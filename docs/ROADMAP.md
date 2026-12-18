@@ -18,10 +18,24 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [x] Exclusive file lock per open database (`FileStorage::open`)
 - [x] Single-file format: double-slot header, pages, checksums
       (`src/storage/format.rs`)
-- [ ] Fault-injecting backend (torn writes, failed syncs, crash points), used
-      by the tests of every item below
-- [ ] Free-page tracking, so copy-on-write pages can be reused
-- [ ] Bε-tree: point get, put, delete, range scan (`src/storage/betree.rs`)
+- [x] Fault-injecting backend: lost, torn and reordered writes, failed
+      syncs, crash points (`src/storage/faulty.rs`). The pager's crash-point
+      sweep is in `tests/crash_pager.rs`. Every item below gets one too.
+- [x] Free-page tracking, so copy-on-write pages can be reused: a free list
+      stored as a copy-on-write page chain, with a crash sweep that checks
+      for leaks (`src/storage/format.rs`, `tests/crash_pager.rs`)
+- [x] Bε-tree: point get, put, delete, range scan, with an integrity checker
+      (`src/storage/betree.rs`). Model-based property test in
+      `tests/betree_model.rs`, crash sweep in `tests/crash_betree.rs`.
+- [x] Page cache of decoded nodes with CLOCK eviction (`src/storage/cache.rs`).
+      Point reads went from about 41k/s to about 347k/s with the default
+      1,024 pages, and about 1.36M/s when the whole tree fits.
+- [ ] Optional: read nodes in place instead of decoding them, to speed up
+      cache misses. Worth doing only if benchmarks show cold reads matter.
+- [ ] Overflow pages for large values (today a key plus its value is limited
+      to a quarter of a page)
+- [ ] Streaming range iterator (today `range` collects its results)
+- [ ] Merge underfull nodes after deletes
 - [ ] Append-only log with group commit and crash recovery (`src/storage/log.rs`)
 - [ ] MVCC snapshots and optimistic write transactions with write-write
       conflict checks (`src/storage/mvcc.rs`)
@@ -46,6 +60,9 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [ ] WebAssembly build (memory and OPFS backends)
 
 ## M4: Hardening
+
+- [ ] Give free pages at the end of the file back to the OS (truncate after
+      the header that stops using them is durable), plus an explicit compact
 
 - [ ] Encryption at rest (AES-GCM per page and per log record, new format
       version)

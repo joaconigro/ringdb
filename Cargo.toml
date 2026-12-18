@@ -9,3 +9,8 @@ crc32fast = "1"
 
 [dev-dependencies]
 proptest = "1"
+
+# Optimize dependencies (crc32fast, proptest) even in debug builds: the crash
+# sweeps checksum millions of pages. Our own code stays unoptimized.
+[profile.dev.package."*"]
+opt-level = 3

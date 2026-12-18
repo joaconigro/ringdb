@@ -89,11 +89,22 @@ own has no snapshot to look its target up in.
   indexed-read speed. Each internal node keeps a small buffer of pending writes
   that are pushed down in batches, which brings writes close to LSM-tree speed.
   Unlike an LSM-tree, it fits naturally in a single file.
+  - Pivots may use at most half of an internal node's page, and the buffer
+    gets the rest. A node flushes only when it outgrows its page, and it
+    sends everything bound for its busiest child in one batch.
+  - The newest message for a key is always the highest one in the tree, so a
+    point read stops at the first message it meets.
+  - Nodes changed in a transaction are kept in memory and written once at
+    commit, copy-on-write, so the pending-page rule makes the tree crash safe.
 - **Write path:** an append-only log with group commit, which batches many
   commits into one fsync. Durability is configurable: full sync, batched, or
   in-memory only.
 - **Read path:** pages are read through a pluggable storage layer
-  (`src/storage/vfs.rs`) into a page cache, with prefix-compressed path keys.
+  (`src/storage/vfs.rs`) into a cache of decoded nodes with CLOCK eviction
+  (`src/storage/cache.rs`). Prefix-compressed path keys are still planned.
+  Copy-on-write keeps the cache simple: a committed page never changes while
+  it is live, so cached nodes never need invalidating, only evicting when
+  their page is freed.
   The backend is a file on native targets, memory for tests and in-memory
   mode, and OPFS or memory in browsers. Memory-mapping is at most an optional
   optimization for unencrypted native files: it is not available in
@@ -106,6 +117,16 @@ own has no snapshot to look its target up in.
   catches pages written to the wrong place, not just bit rot. A commit syncs
   the data pages before it writes the header, and pages are copy-on-write, so
   the old header always points at intact data.
+- **Free pages:** a page freed by a transaction is still referenced by the
+  last commit, so it becomes reusable only once the next commit is durable.
+  With MVCC it will also wait until no snapshot can still see it. The free
+  list is itself a copy-on-write chain of pages, which the header points
+  to.
+- **I/O failures are fatal to the handle.** After a failed `fsync`, the OS
+  may already have dropped the dirty pages while reads still return them. So
+  a failed write or sync poisons the handle, and the app must reopen the
+  database, which recovers the last commit known to be on disk. Retrying in
+  place could commit a header that points at data that was never written.
 
 ## Concurrency: MVCC
 

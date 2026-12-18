@@ -25,6 +25,32 @@ pub trait Storage: Send + Sync {
     fn sync(&self) -> Result<()>;
 }
 
+macro_rules! forward_storage {
+    ($($ty:ty),*) => {$(
+        impl<T: Storage + ?Sized> Storage for $ty {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+                (**self).read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+                (**self).write_at(offset, buf)
+            }
+            fn size(&self) -> Result<u64> {
+                (**self).size()
+            }
+            fn set_size(&self, len: u64) -> Result<()> {
+                (**self).set_size(len)
+            }
+            fn sync(&self) -> Result<()> {
+                (**self).sync()
+            }
+        }
+    )*};
+}
+
+// Shared handles are storage too, so a test can keep a reference to a store
+// it gave away, and several components can share one store.
+forward_storage!(&T, std::sync::Arc<T>, Box<T>);
+
 /// A store held entirely in memory. Nothing survives the process.
 #[derive(Debug, Default)]
 pub struct MemStorage {
