@@ -10,6 +10,9 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [x] Value types and their storage encoding (`src/value.rs`)
 - [x] Property tests for key ordering, ranges and canonical decoding
       (`tests/key_encoding.rs`, `proptest`)
+- [x] Typed path segments (indexes and strings) with `%XX` escapes in text
+- [x] Value types Timestamp, Date (`src/time.rs`), Decimal (`src/decimal.rs`)
+      and Point (`src/geo.rs`)
 
 ## M1: Storage core (in progress)
 
@@ -48,7 +51,13 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       settles the open questions on replace vs merge and on values with
       children.
 - [ ] Links, backlinks and `follow()`, plus the delete policy for link targets
-- [ ] Order-preserving value encoding for index keys
+- [ ] Order-preserving value encoding for index keys, ordered across types
+      (Int, Float and Decimal by magnitude)
+- [ ] JSON import and export (behind a `serde_json` feature): arrays as index
+      segments, markers for empty `{}` and `[]`
+- [ ] Parse ISO 8601 text into Timestamp and Date where a constraint declares
+      the type
+- [ ] Geo indexes on Point patterns via a space-filling curve (Hilbert or S2)
 - [ ] Indexes on path patterns, including unique indexes
 - [ ] Constraints on path patterns (required, type)
 - [ ] Opt-in serializable isolation (read-set validation)

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 743eb3256a8a506d06f4bc97d0f28a7d7e71d7f8792eee273adfb2f55a2539fd # shrinks to p = Path { segments: [Str("/")] }
+cc 245ad7f27bb09583f9467a869fc0bf93b21e26960ff033138b2b88976352a025 # shrinks to a = Path { segments: [Str("a")] }, seg = Str("/")

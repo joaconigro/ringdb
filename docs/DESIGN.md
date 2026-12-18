@@ -30,7 +30,9 @@ The database is one ordered tree of paths, like a filesystem crossed with JSON:
 users/42/name          → "Ana"
 users/42/email         → "ana@mail.com"
 users/42/address/city  → "Salta"
-orders/7/total         → 1520.00
+users/42/tags/0        → "admin"          (array element 0)
+orders/7/total         → 1520.00          (an exact Decimal, not a float)
+orders/7/placed        → 2024-03-15T10:30:00Z
 orders/7/customer      → @users/42        (a link, not a copy)
 ```
 
@@ -46,22 +48,73 @@ any depth.
 
 ### Paths and patterns
 
-- A path is a list of one or more non-empty segments joined by `/`.
-- `*` is reserved for patterns, where it matches exactly one segment.
+- A path is a list of one or more **typed segments**: an index (`u64`) or a
+  non-empty string. Indexes sort numerically and before strings, so
+  `users/7` sorts before `users/42`, and array elements stay in order.
+- In text, segments are joined by `/`. A segment is an index exactly when it
+  is a canonical decimal number (`0`, or digits with no leading zero). So
+  `007` and `-1` are strings.
+- `%XX` escapes a byte inside a string segment: `%342` is the string `"42"`,
+  `a%2Fb` is the single segment `"a/b"`, and `%2A` is a literal `*`. Paths
+  print with exactly the escapes they need, so text round-trips.
+- A bare `*` is reserved for patterns, where it matches exactly one segment
+  of either type.
 - Keys use an order-preserving encoding (see `src/path.rs`), so a path's
   descendants form one contiguous key range (`Path::subtree_range` includes
   the path itself, and `Path::descendants_range` excludes it).
 
 ### Values
 
-Null, Bool, Int (i64), Float (f64), String, Bytes and Link (a reference to a
-path). Objects are not a stored value type: `put("users/42", obj!{...})`
-explodes into one key per leaf, and `get("users/42")` reassembles them. So
-`get` returns a node (a leaf value or an object tree), not a `Value`.
+| Type | Stored as | Notes |
+|---|---|---|
+| Null, Bool | tag only | |
+| Int | i64 | |
+| Float | f64 | |
+| Decimal | i128 mantissa + scale (0 to 38) | exact, for money: `1520.00` is 152000 with scale 2. The scale is kept, as in SQL `NUMERIC`. |
+| String | UTF-8 | |
+| Bytes | raw | |
+| Timestamp | i64 microseconds since 1970, UTC | an instant. Microseconds cover ±292,000 years. |
+| Date | i32 days since 1970 | a calendar day with no time zone, so a birthday never shifts |
+| Point | f64 latitude, f64 longitude (WGS 84) | geo indexes come in M2 |
+| Link | an encoded path | a typed reference: following it is the join |
+
+Objects are not a stored value type: `put("users/42", obj!{...})` explodes
+into one key per leaf, and `get("users/42")` reassembles them. So `get`
+returns a node (a leaf value or an object tree), not a `Value`.
 
 Values are stored with a compact tagged encoding (`Value::encode`). That
 encoding is not order-preserving. Indexes need a second, sortable encoding of
-values, which comes in M2.
+values, which comes in M2. It orders types as Null < Bool < numbers (Int,
+Float and Decimal compared by magnitude) < Timestamp < Date < String < Bytes
+< Link. Points have no meaningful order, so they get their own index kind.
+
+### JSON
+
+JSON maps onto paths with nothing extra stored, and it stays queryable,
+indexable and partly updatable:
+
+- Objects explode into string segments. Object keys are always strings,
+  even `{"42": …}`, so they come back as objects.
+- Arrays explode into index segments (`tags/0`, `tags/1`). On reassembly,
+  index children become an array and string children become an object.
+- Integers that fit in an i64 become Int, and other numbers become Float.
+  Integers too large for an i64 are rejected, not rounded.
+- Empty `{}` and `[]` have no leaves, so they are stored as marker values
+  (M2).
+- Strings stay strings. A constraint can declare a pattern's type (such as
+  Timestamp), and then ISO 8601 text is parsed into it on write (M2).
+
+Storing a whole document as one opaque value (CBOR) is possible later, for
+documents that are never queried inside. It needs overflow pages first.
+
+### Geo
+
+`Point` is a value type today. A geo index (M2) maps each point to a cell on
+a space-filling curve (Hilbert or S2), so nearby points get nearby numbers.
+The index is then an ordinary one in the same tree, and "within this box"
+or "within 5 km" becomes a few range scans plus an exact distance filter. It
+needs no separate spatial structure such as an R-tree. Lines and polygons
+need several index entries each, one per covering cell, and come later.
 
 ## Target API
 
@@ -71,7 +124,7 @@ db.index("users/*/email", Unique)?;
 
 let mut tx = db.write();
 tx.put("users/42", obj! { name: "Ana", email: "ana@mail.com", address: { city: "Salta" } })?;
-tx.put("orders/7", obj! { total: 1520.00, customer: link("users/42") })?;
+tx.put("orders/7", obj! { total: dec("1520.00"), placed: Timestamp::now(), customer: link("users/42") })?;
 tx.commit()?;
 
 let r = db.read();                                      // lock-free snapshot
@@ -181,9 +234,6 @@ multi-writer MVCC, and a single portable file.
 
 ## Open questions
 
-- Should numeric segments sort numerically (`users/7` before `users/42`)?
-  Today, segments compare as raw bytes. Typed segments would fix this at the
-  cost of a slightly more complex encoding.
 - Page size (4 KiB vs 16 KiB) and the size of the Bε-tree node buffers.
 - How a link behaves when its target is deleted: reject the delete, cascade it,
   or leave a dangling link. Whichever is chosen needs backlinks (see MVCC).
