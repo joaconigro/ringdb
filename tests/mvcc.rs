@@ -268,15 +268,23 @@ proptest! {
 
 // ---- threaded stress tests ----
 
-const ACCOUNTS: u32 = 16;
+// Enough padded accounts to fill many leaves and, while snapshots pin
+// versions, more than one overlay chunk, so range reads cross chunks.
+const ACCOUNTS: u32 = 200;
 const START: u64 = 1000;
 
 fn account(i: u32) -> Vec<u8> {
-    format!("acct/{i:02}").into_bytes()
+    format!("acct/{i:03}").into_bytes()
+}
+
+fn encode_balance(n: u64) -> Vec<u8> {
+    let mut out = n.to_le_bytes().to_vec();
+    out.resize(48, b'.');
+    out
 }
 
 fn balance(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes(bytes.try_into().unwrap())
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
 
 /// Writers move money between accounts with read-modify-write transactions,
@@ -289,7 +297,7 @@ fn bank(durability: Durability, checkpoint_bytes: u64) {
     {
         let mut tx = store.write().unwrap();
         for i in 0..ACCOUNTS {
-            tx.put(&account(i), &START.to_le_bytes()).unwrap();
+            tx.put(&account(i), &encode_balance(START)).unwrap();
         }
         tx.commit().unwrap();
     }
@@ -319,8 +327,8 @@ fn bank(durability: Durability, checkpoint_bytes: u64) {
                             let a = balance(&tx.get(&account(from)).unwrap().unwrap());
                             let b = balance(&tx.get(&account(to)).unwrap().unwrap());
                             let amount = rand() % (a + 1);
-                            tx.put(&account(from), &(a - amount).to_le_bytes()).unwrap();
-                            tx.put(&account(to), &(b + amount).to_le_bytes()).unwrap();
+                            tx.put(&account(from), &encode_balance(a - amount)).unwrap();
+                            tx.put(&account(to), &encode_balance(b + amount)).unwrap();
                             match tx.commit() {
                                 Ok(_) => break,
                                 Err(Error::Conflict) => {
@@ -335,12 +343,23 @@ fn bank(durability: Durability, checkpoint_bytes: u64) {
             })
             .collect();
 
-        for _ in 0..3 {
+        for reader in 0..3 {
             let (store, done, checked) = (&store, &done, &snapshots_checked);
             scope.spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     let r = store.read().unwrap();
-                    let range = r.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+                    // One reader streams slowly, so commits, folds and
+                    // checkpoints happen between its chunks.
+                    let range: Vec<_> = r
+                        .iter(Bound::Unbounded, Bound::Unbounded)
+                        .enumerate()
+                        .map(|(n, e)| {
+                            if reader == 0 && n % 16 == 0 {
+                                std::thread::yield_now();
+                            }
+                            e.unwrap()
+                        })
+                        .collect();
                     assert_eq!(range.len(), ACCOUNTS as usize);
                     let sum: u64 = range.iter().map(|(_, v)| balance(v)).sum();
                     assert_eq!(sum, total, "snapshot {} is torn", r.snapshot());

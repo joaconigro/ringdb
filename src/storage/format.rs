@@ -39,12 +39,35 @@
 //! goes into pages that are already free (or new pages at the end of the
 //! file), and the old chain's pages become free once the commit lands.
 //!
-//! When snapshots arrive (MVCC), pending pages will instead wait until no
-//! reader can still see the commit that referenced them.
+//! Pages freed while snapshots may still read them wait in **limbo** until
+//! [`Pager::reclaim`] says no such reader is left (see `free_deferred`).
+//!
+//! # Units
+//!
+//! The tails of large values are packed into **unit pages**: pages split into
+//! 512-byte units, each tail taking one run of units, or two runs when that
+//! fills leftover units ([`Pager::allocate_units`]). Unit pages carry no page
+//! checksum; the value's owner keeps a checksum of its bytes.
+//!
+//! - New units are written in place, into units the last commit does not
+//!   use, with a write that covers only those units. Units are 512-byte
+//!   aligned, so the write never shares a disk sector with live data: the
+//!   same assumption the two header slots make.
+//! - Freed units follow the rules of freed pages: pending until the next
+//!   commit, in limbo while readers may read them. A unit page whose last
+//!   unit is freed is freed as a page.
+//! - Which units are live is recorded in the **unit table**: for every page,
+//!   a bitmask of its live units (`units per page / 8` bytes, at least 1),
+//!   stored densely by page id in table pages. A chain of directory pages,
+//!   `[next: u64][count: u32][count × table page id: u64]`, lists the table
+//!   pages by index (0 for a table page with no unit page), and the header
+//!   points at it. A commit rewrites only the table pages that changed,
+//!   copy-on-write, and then the directory.
 //!
 //! All integers are little-endian.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
@@ -54,7 +77,7 @@ use crate::storage::vfs::Storage;
 pub type PageId = u64;
 
 pub const MAGIC: [u8; 8] = *b"pathdb\0\x1a";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 pub const MIN_PAGE_SIZE: u32 = 1024;
 pub const MAX_PAGE_SIZE: u32 = 64 * 1024;
@@ -64,6 +87,8 @@ const HEADER_LEN: usize = 128;
 const CHECKSUM_LEN: usize = 4;
 /// `next` and `count` at the start of each free-list page.
 const FREELIST_PAGE_HEADER: usize = 12;
+/// Size of the units that unit pages are split into.
+pub const UNIT_SIZE: usize = 512;
 
 /// The committed database state recorded in a header slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +110,9 @@ pub struct Header {
     /// The last log transaction whose changes this commit includes. Recovery
     /// replays only later log records.
     pub checkpoint_txn: u64,
+    /// First page of the unit table's directory chain, or 0 if no page
+    /// holds units.
+    pub units: PageId,
 }
 
 impl Header {
@@ -100,7 +128,8 @@ impl Header {
         b[48..56].copy_from_slice(&self.free_count.to_le_bytes());
         b[56..64].copy_from_slice(&self.db_id.to_le_bytes());
         b[64..72].copy_from_slice(&self.checkpoint_txn.to_le_bytes());
-        // 72..124 reserved, zero.
+        b[72..80].copy_from_slice(&self.units.to_le_bytes());
+        // 80..124 reserved, zero.
         let crc = crc32fast::hash(&b[..HEADER_LEN - CHECKSUM_LEN]);
         b[HEADER_LEN - CHECKSUM_LEN..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         b
@@ -128,24 +157,33 @@ impl Header {
             free_count: u64_at(48),
             db_id: u64_at(56),
             checkpoint_txn: u64_at(64),
+            units: u64_at(72),
         };
         let sane = valid_page_size(h.page_size)
             && h.page_count >= 1
             && h.root < h.page_count
             && h.freelist < h.page_count
             && h.free_count < h.page_count
-            && (h.freelist == 0) == (h.free_count == 0);
+            && h.units < h.page_count
+            // A free-list chain may hold no entries: when the only free
+            // page becomes the chain's own page, nothing is left to list.
+            && (h.freelist != 0 || h.free_count == 0);
         if sane {
             SlotState::Valid(h)
         } else {
-            SlotState::Invalid
+            SlotState::Insane(h.sequence)
         }
     }
 }
 
 enum SlotState {
     NoMagic,
+    /// Torn or damaged: the checksum does not match.
     Invalid,
+    /// The checksum matches but the contents are impossible. A torn write
+    /// cannot do that, only a bug or deliberate tampering, so this is never
+    /// silently skipped in favor of an older commit.
+    Insane(u64),
     Unsupported(u32),
     Valid(Header),
 }
@@ -170,7 +208,7 @@ fn corrupt(what: impl Into<String>) -> Error {
 /// durably point at data that was never written. Reopening is the only safe
 /// way forward: it recovers the last commit that is known to be on disk.
 pub struct Pager<S: Storage> {
-    storage: S,
+    io: Arc<PageIo<S>>,
     /// The last committed header.
     header: Header,
     /// Page count including pages allocated since the last commit.
@@ -186,13 +224,191 @@ pub struct Pager<S: Storage> {
     allocated: BTreeSet<PageId>,
     /// The pages holding the committed free-list chain, in chain order.
     freelist_pages: Vec<PageId>,
+    /// Freed pages that a reader may still be using, by id: the epoch tag
+    /// from [`Pager::free_deferred`], and whether the page was freed since
+    /// the last commit. A commit records them as free (no reader survives a
+    /// reopen), but they are only handed out after [`Pager::reclaim`].
+    limbo: BTreeMap<PageId, (u64, bool)>,
+    /// Pages holding units, as of the transaction so far.
+    units: BTreeMap<PageId, UnitPage>,
+    /// Unit pages with available units, by their longest run of them.
+    unit_room: BTreeSet<(u32, PageId)>,
+    /// Unit pages holding limbo units.
+    unit_limbo: BTreeSet<PageId>,
+    /// Each unit page as it was before this transaction first changed it
+    /// (`None`: not a unit page then).
+    unit_undo: BTreeMap<PageId, Option<UnitPage>>,
+    /// The committed unit table: its page for each index, 0 for none.
+    unit_table: Vec<PageId>,
+    /// The pages holding the committed unit directory, in chain order.
+    unit_dir_pages: Vec<PageId>,
+}
+
+/// The units of one unit page, as bitmasks (bit `i` is unit `i`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UnitPage {
+    /// Units holding data.
+    live: u128,
+    /// Units freed since the last commit that it still references.
+    pending: u128,
+    /// Units allocated since the last commit.
+    allocated: u128,
+    /// Freed units a reader may still read: their mask, epoch tag, and
+    /// whether they were freed since the last commit.
+    limbo: Vec<(u128, u64, bool)>,
+}
+
+impl UnitPage {
+    /// Units that may be written now.
+    fn available(&self, all: u128) -> u128 {
+        let limbo = self.limbo.iter().fold(0, |m, l| m | l.0);
+        all & !self.live & !self.pending & !limbo
+    }
+}
+
+/// A run of units in one unit page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitRun {
+    pub page: PageId,
+    pub unit: u32,
+    pub units: u32,
+}
+
+impl UnitRun {
+    fn mask(&self) -> u128 {
+        unit_mask(self.unit, self.units)
+    }
+}
+
+/// Bits `first..first + n`.
+fn unit_mask(first: u32, n: u32) -> u128 {
+    let ones = if n >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << n) - 1
+    };
+    ones << first
+}
+
+/// The first run of `n` set bits in `mask`.
+fn find_run(mask: u128, n: u32) -> Option<u32> {
+    (0..=128u32.saturating_sub(n)).find(|&i| mask & unit_mask(i, n) == unit_mask(i, n))
+}
+
+/// The length of the longest run of set bits in `mask`.
+fn longest_run(mut mask: u128) -> u32 {
+    let mut best = 0;
+    while mask != 0 {
+        mask &= mask << 1;
+        best += 1;
+    }
+    best
+}
+
+/// Reading and writing pages: the part of a [`Pager`] that readers share.
+/// Reads do not check the page count, which only the pager knows; they check
+/// each page's checksum, which covers its id.
+pub struct PageIo<S: Storage> {
+    storage: S,
+    page_size: usize,
     poisoned: AtomicBool,
+}
+
+impl<S: Storage> PageIo<S> {
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    /// Bytes available to callers in each page.
+    pub fn payload_size(&self) -> usize {
+        self.page_size - CHECKSUM_LEN
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
+
+    /// Runs a mutating storage operation, poisoning the pager if it fails.
+    fn mutate<T>(&self, op: impl FnOnce(&S) -> Result<T>) -> Result<T> {
+        op(&self.storage).inspect_err(|_| self.poisoned.store(true, Ordering::Release))
+    }
+
+    fn page_crc(id: PageId, payload: &[u8]) -> u32 {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&id.to_le_bytes());
+        h.update(payload);
+        h.finalize()
+    }
+
+    fn write_page(&self, id: PageId, payload: &[u8]) -> Result<()> {
+        self.check_poisoned()?;
+        if payload.len() > self.payload_size() {
+            return Err(Error::InvalidArgument("payload larger than a page"));
+        }
+        let mut page = vec![0u8; self.page_size];
+        page[..payload.len()].copy_from_slice(payload);
+        let (body, crc) = page.split_at_mut(self.payload_size());
+        crc.copy_from_slice(&Self::page_crc(id, body).to_le_bytes());
+        self.mutate(|s| s.write_at(id * self.page_size as u64, &page))
+    }
+
+    fn unit_offset(&self, id: PageId, unit: u32) -> u64 {
+        id * self.page_size as u64 + (unit as usize * UNIT_SIZE) as u64
+    }
+
+    fn write_units(&self, id: PageId, unit: u32, data: &[u8]) -> Result<()> {
+        self.check_poisoned()?;
+        self.mutate(|s| s.write_at(self.unit_offset(id, unit), data))
+    }
+
+    /// Reads `len` bytes from the units of page `id`, starting at `unit`.
+    /// Units carry no checksum: their owner keeps one.
+    pub fn read_units(&self, id: PageId, unit: u32, len: usize) -> Result<Vec<u8>> {
+        self.check_poisoned()?;
+        if id == 0 || unit as usize * UNIT_SIZE + len > self.page_size {
+            return Err(corrupt(format!(
+                "units {unit}+{len} B of page {id} are out of range"
+            )));
+        }
+        let mut data = vec![0u8; len];
+        self.storage
+            .read_at(self.unit_offset(id, unit), &mut data)?;
+        Ok(data)
+    }
+
+    /// Reads page `id` and verifies its checksum. Returns the payload.
+    pub fn read_page(&self, id: PageId) -> Result<Vec<u8>> {
+        self.check_poisoned()?;
+        if id == 0 {
+            return Err(Error::InvalidArgument("page 0 is the header"));
+        }
+        let mut page = vec![0u8; self.page_size];
+        self.storage
+            .read_at(id * self.page_size as u64, &mut page)?;
+        let stored = u32::from_le_bytes(page[self.payload_size()..].try_into().unwrap());
+        page.truncate(self.payload_size());
+        if Self::page_crc(id, &page) != stored {
+            return Err(corrupt(format!("checksum mismatch on page {id}")));
+        }
+        Ok(page)
+    }
 }
 
 impl<S: Storage> Pager<S> {
     fn new(storage: S, header: Header) -> Self {
         Pager {
-            storage,
+            io: Arc::new(PageIo {
+                storage,
+                page_size: header.page_size as usize,
+                poisoned: AtomicBool::new(false),
+            }),
             page_count: header.page_count,
             header,
             committed_free: BTreeSet::new(),
@@ -200,7 +416,13 @@ impl<S: Storage> Pager<S> {
             pending: BTreeSet::new(),
             allocated: BTreeSet::new(),
             freelist_pages: Vec::new(),
-            poisoned: AtomicBool::new(false),
+            limbo: BTreeMap::new(),
+            units: BTreeMap::new(),
+            unit_room: BTreeSet::new(),
+            unit_limbo: BTreeSet::new(),
+            unit_undo: BTreeMap::new(),
+            unit_table: Vec::new(),
+            unit_dir_pages: Vec::new(),
         }
     }
 
@@ -223,6 +445,7 @@ impl<S: Storage> Pager<S> {
             free_count: 0,
             db_id: crate::storage::random_u64(),
             checkpoint_txn: 0,
+            units: 0,
         };
         storage.set_size(page_size as u64)?;
         // Both slots start valid, so a crash right after creation is harmless.
@@ -252,6 +475,17 @@ impl<S: Storage> Pager<S> {
                 _ => None,
             })
             .max_by_key(|h| h.sequence);
+        let insane = slots.iter().find_map(|s| match s {
+            SlotState::Insane(seq) => Some(*seq),
+            _ => None,
+        });
+        if let Some(seq) = insane
+            && newest.is_none_or(|h| seq > h.sequence)
+        {
+            return Err(corrupt(format!(
+                "header {seq} has a valid checksum but impossible contents"
+            )));
+        }
         let header = match newest {
             Some(h) => h,
             None => {
@@ -278,6 +512,7 @@ impl<S: Storage> Pager<S> {
         // are simply overwritten by later allocations.
         let mut pager = Pager::new(storage, header);
         pager.load_freelist()?;
+        pager.load_units()?;
         Ok(pager)
     }
 
@@ -329,8 +564,241 @@ impl<S: Storage> Pager<S> {
         Ok(())
     }
 
+    /// Reads and validates the committed unit table.
+    fn load_units(&mut self) -> Result<()> {
+        let h = self.header;
+        let all = self.all_units();
+        let (dir_pages, table) = self.read_id_chain(h.units, "unit directory")?;
+        let entries = self.unit_table_entries();
+        let mask_bytes = self.unit_mask_bytes();
+        let mut meta: BTreeSet<PageId> = dir_pages.iter().copied().collect();
+        meta.extend(&self.freelist_pages);
+        for &id in table.iter().filter(|&&id| id != 0) {
+            if id >= h.page_count || self.is_free(id) || !meta.insert(id) {
+                return Err(corrupt(format!("unit table page {id} is invalid")));
+            }
+        }
+        for (i, &table_page) in table.iter().enumerate() {
+            if table_page == 0 {
+                continue;
+            }
+            let page = self.read_page(table_page)?;
+            for (j, raw) in page.chunks_exact(mask_bytes).take(entries).enumerate() {
+                let mut bytes = [0u8; 16];
+                bytes[..mask_bytes].copy_from_slice(raw);
+                let live = u128::from_le_bytes(bytes);
+                if live == 0 {
+                    continue;
+                }
+                let id = (i * entries + j) as PageId;
+                if live & !all != 0
+                    || id == 0
+                    || id >= h.page_count
+                    || id == h.root
+                    || self.is_free(id)
+                    || meta.contains(&id)
+                {
+                    return Err(corrupt(format!("unit page {id} is invalid")));
+                }
+                self.units.insert(
+                    id,
+                    UnitPage {
+                        live,
+                        ..UnitPage::default()
+                    },
+                );
+            }
+        }
+        let ids: Vec<PageId> = self.units.keys().copied().collect();
+        for id in ids {
+            self.index_unit_page(id);
+        }
+        self.unit_table = table;
+        self.unit_dir_pages = dir_pages;
+        Ok(())
+    }
+
+    /// Reads a chain of `[next][count][count × id]` pages. Returns its pages
+    /// and the ids it lists, in order.
+    fn read_id_chain(&self, first: PageId, what: &str) -> Result<(Vec<PageId>, Vec<PageId>)> {
+        let mut chain = Vec::new();
+        let mut ids = Vec::new();
+        let mut next = first;
+        while next != 0 {
+            if next >= self.header.page_count || chain.contains(&next) || self.is_free(next) {
+                return Err(corrupt(format!("{what} page {next} is invalid")));
+            }
+            let page = self.read_page(next)?;
+            let count = u32::from_le_bytes(page[8..12].try_into().unwrap()) as usize;
+            if count > self.freelist_capacity() {
+                return Err(corrupt(format!("{what} page {next} is overfull")));
+            }
+            for raw in page[FREELIST_PAGE_HEADER..][..count * 8].chunks_exact(8) {
+                ids.push(u64::from_le_bytes(raw.try_into().unwrap()));
+            }
+            chain.push(next);
+            next = u64::from_le_bytes(page[0..8].try_into().unwrap());
+        }
+        Ok((chain, ids))
+    }
+
     pub fn header(&self) -> &Header {
         &self.header
+    }
+
+    /// Units in each unit page.
+    pub fn units_per_page(&self) -> u32 {
+        (self.page_size() / UNIT_SIZE) as u32
+    }
+
+    fn all_units(&self) -> u128 {
+        unit_mask(0, self.units_per_page())
+    }
+
+    fn unit_mask_bytes(&self) -> usize {
+        (self.units_per_page() as usize / 8).max(1)
+    }
+
+    /// Pages whose masks fit in one unit table page.
+    fn unit_table_entries(&self) -> usize {
+        self.payload_size() / self.unit_mask_bytes()
+    }
+
+    /// The live units of every unit page, as bitmasks.
+    pub fn unit_pages(&self) -> impl Iterator<Item = (PageId, u128)> + '_ {
+        self.units.iter().map(|(&id, p)| (id, p.live))
+    }
+
+    /// Pages holding allocation metadata: the free list, the unit table and
+    /// its directory.
+    pub fn meta_page_count(&self) -> usize {
+        self.freelist_pages.len()
+            + self.unit_table.iter().filter(|&&id| id != 0).count()
+            + self.unit_dir_pages.len()
+    }
+
+    /// Records a unit page's new state, saving its state from before this
+    /// transaction first if needed. `None` makes it an ordinary page.
+    fn set_unit_page(&mut self, id: PageId, page: Option<UnitPage>) {
+        if !self.unit_undo.contains_key(&id) {
+            let before = self.units.get(&id).cloned();
+            self.unit_undo.insert(id, before);
+        }
+        self.put_unit_page(id, page);
+    }
+
+    fn put_unit_page(&mut self, id: PageId, page: Option<UnitPage>) {
+        self.unindex_unit_page(id);
+        match page {
+            Some(page) => {
+                self.units.insert(id, page);
+                self.index_unit_page(id);
+            }
+            None => {
+                self.units.remove(&id);
+            }
+        }
+    }
+
+    fn index_unit_page(&mut self, id: PageId) {
+        let all = self.all_units();
+        let page = &self.units[&id];
+        let run = longest_run(page.available(all));
+        if run > 0 {
+            self.unit_room.insert((run, id));
+        }
+        if !page.limbo.is_empty() {
+            self.unit_limbo.insert(id);
+        }
+    }
+
+    fn unindex_unit_page(&mut self, id: PageId) {
+        let all = self.all_units();
+        if let Some(page) = self.units.get(&id) {
+            self.unit_room
+                .remove(&(longest_run(page.available(all)), id));
+        }
+        self.unit_limbo.remove(&id);
+    }
+
+    /// Takes `n` units (1 to a page's worth) that are safe to write: one run
+    /// in the unit page whose longest free run fits best, or else two runs,
+    /// the first filling the longest free run anywhere, so that leftover
+    /// units get used. New unit pages are taken only when no unit is free.
+    pub fn allocate_units(&mut self, n: u32) -> Vec<UnitRun> {
+        assert!((1..=self.units_per_page()).contains(&n), "{n} units");
+        if self.unit_room.range((n, 0)..).next().is_none()
+            && let Some(&(longest, _)) = self.unit_room.last()
+        {
+            let first = self.allocate_run(longest);
+            return vec![first, self.allocate_run(n - longest)];
+        }
+        vec![self.allocate_run(n)]
+    }
+
+    /// Takes one run of `n` units: best fit, else in a new unit page.
+    fn allocate_run(&mut self, n: u32) -> UnitRun {
+        let all = self.all_units();
+        let (page, mut state) = match self.unit_room.range((n, 0)..).next() {
+            Some(&(_, id)) => (id, self.units[&id].clone()),
+            None => (self.allocate(), UnitPage::default()),
+        };
+        let unit = find_run(state.available(all), n).expect("indexed by its longest run");
+        let run = UnitRun {
+            page,
+            unit,
+            units: n,
+        };
+        state.live |= run.mask();
+        state.allocated |= run.mask();
+        self.set_unit_page(page, Some(state));
+        run
+    }
+
+    /// Writes `data` (at most `run.units` units) to a run allocated since the
+    /// last commit. Only those units' bytes are written.
+    pub fn write_units(&self, run: UnitRun, data: &[u8]) -> Result<()> {
+        let ours = data.len() <= run.units as usize * UNIT_SIZE
+            && run.unit + run.units <= self.units_per_page()
+            && self
+                .units
+                .get(&run.page)
+                .is_some_and(|p| p.allocated & run.mask() == run.mask());
+        if !ours {
+            return Err(Error::InvalidArgument(
+                "units were not allocated in this transaction",
+            ));
+        }
+        self.io.write_units(run.page, run.unit, data)
+    }
+
+    /// Releases a run of units that readers may still be using: like
+    /// [`Pager::free_deferred`] for pages. Freeing a page's last live unit
+    /// frees the page.
+    pub fn free_units_deferred(&mut self, run: UnitRun, epoch: u64) -> Result<()> {
+        self.check_poisoned()?;
+        let id = run.page;
+        if run.units == 0 || run.unit + run.units > self.units_per_page() {
+            return Err(Error::InvalidArgument("units out of range"));
+        }
+        let bits = run.mask();
+        let Some(mut page) = self.units.get(&id).cloned() else {
+            return Err(Error::InvalidArgument("not a unit page"));
+        };
+        if page.live & bits != bits {
+            return Err(Error::InvalidArgument("units are not live"));
+        }
+        page.live &= !bits;
+        page.limbo.push((bits, epoch, true));
+        if page.live == 0 {
+            // The page as a whole now waits like any freed page; its limbo
+            // units go with it.
+            self.set_unit_page(id, None);
+            self.free_deferred(id, epoch)
+        } else {
+            self.set_unit_page(id, Some(page));
+            Ok(())
+        }
     }
 
     pub fn page_size(&self) -> usize {
@@ -352,14 +820,21 @@ impl<S: Storage> Pager<S> {
         self.page_count
     }
 
-    /// Pages that are free now or will be after the next commit.
+    /// Pages that are free now, will be after the next commit, or wait in
+    /// limbo for readers to finish.
     pub fn free_page_count(&self) -> usize {
-        self.free.len() + self.pending.len()
+        self.free.len() + self.pending.len() + self.limbo.len()
     }
 
-    /// True if `id` is free now or will be after the next commit.
+    /// True if `id` is free now, will be after the next commit, or waits in
+    /// limbo for readers to finish.
     pub fn is_free(&self, id: PageId) -> bool {
-        self.free.contains(&id) || self.pending.contains(&id)
+        self.free.contains(&id) || self.pending.contains(&id) || self.limbo.contains_key(&id)
+    }
+
+    /// True if `id` was freed but may still be read by a reader.
+    pub fn in_limbo(&self, id: PageId) -> bool {
+        self.limbo.contains_key(&id)
     }
 
     /// Pages used to store the committed free list.
@@ -368,7 +843,12 @@ impl<S: Storage> Pager<S> {
     }
 
     pub fn storage(&self) -> &S {
-        &self.storage
+        &self.io.storage
+    }
+
+    /// Page I/O, to share with readers.
+    pub fn io(&self) -> &Arc<PageIo<S>> {
+        &self.io
     }
 
     /// Returns a page that is safe to write: a free page if there is one
@@ -395,6 +875,9 @@ impl<S: Storage> Pager<S> {
         if self.freelist_pages.contains(&id) {
             return Err(Error::InvalidArgument("page belongs to the free list"));
         }
+        if self.units.contains_key(&id) {
+            return Err(Error::InvalidArgument("page holds units"));
+        }
         if self.allocated.remove(&id) {
             self.free.insert(id);
         } else {
@@ -403,25 +886,87 @@ impl<S: Storage> Pager<S> {
         Ok(())
     }
 
+    /// Releases a page that readers may still be using. It waits in limbo,
+    /// tagged with `epoch`, until [`Pager::reclaim`] is told that no reader
+    /// older than that epoch remains.
+    pub fn free_deferred(&mut self, id: PageId, epoch: u64) -> Result<()> {
+        self.check_poisoned()?;
+        self.check_id(id)?;
+        if self.is_free(id) {
+            return Err(Error::InvalidArgument("page is already free"));
+        }
+        if self.freelist_pages.contains(&id) {
+            return Err(Error::InvalidArgument("page belongs to the free list"));
+        }
+        if self.units.contains_key(&id) {
+            return Err(Error::InvalidArgument("page holds units"));
+        }
+        self.limbo.insert(id, (epoch, true));
+        Ok(())
+    }
+
+    /// Releases the limbo pages tagged `<= oldest_reader` (pass `u64::MAX`
+    /// when there are no readers), as [`Pager::free`] would. Returns them,
+    /// so that caches can drop them.
+    pub fn reclaim(&mut self, oldest_reader: u64) -> Vec<PageId> {
+        let ready: Vec<(PageId, bool)> = self
+            .limbo
+            .iter()
+            .filter(|(_, (tag, _))| *tag <= oldest_reader)
+            .map(|(&id, &(_, since_commit))| (id, since_commit))
+            .collect();
+        for &(id, since_commit) in &ready {
+            self.limbo.remove(&id);
+            if !since_commit {
+                // An earlier commit already recorded it as free.
+                self.free.insert(id);
+            } else if self.allocated.remove(&id) {
+                self.free.insert(id);
+            } else {
+                self.pending.insert(id);
+            }
+        }
+        let waiting: Vec<PageId> = self.unit_limbo.iter().copied().collect();
+        for id in waiting {
+            let mut page = self.units[&id].clone();
+            if page.limbo.iter().all(|l| l.1 > oldest_reader) {
+                continue;
+            }
+            let (released, kept) = page.limbo.into_iter().partition(|l| l.1 <= oldest_reader);
+            page.limbo = kept;
+            for (bits, _, since_commit) in released {
+                if !since_commit {
+                    // Free as of the last commit already.
+                } else if page.allocated & bits == bits {
+                    page.allocated &= !bits;
+                } else {
+                    page.pending |= bits;
+                }
+            }
+            self.set_unit_page(id, Some(page));
+        }
+        ready.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// Forgets every allocation and free since the last commit. Pages written
     /// since then keep their bytes, but nothing references them.
     pub fn rollback(&mut self) {
         self.page_count = self.header.page_count;
-        self.free = self.committed_free.clone();
+        self.limbo.retain(|_, (_, since_commit)| !*since_commit);
+        self.free = &self.committed_free - &self.limbo.keys().copied().collect();
         self.pending.clear();
         self.allocated.clear();
+        for (id, before) in std::mem::take(&mut self.unit_undo) {
+            self.put_unit_page(id, before);
+        }
     }
 
     fn check_poisoned(&self) -> Result<()> {
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
-        Ok(())
+        self.io.check_poisoned()
     }
 
-    /// Runs a mutating storage operation, poisoning the pager if it fails.
     fn mutate<T>(&self, op: impl FnOnce(&S) -> Result<T>) -> Result<T> {
-        op(&self.storage).inspect_err(|_| self.poisoned.store(true, Ordering::Release))
+        self.io.mutate(op)
     }
 
     fn check_id(&self, id: PageId) -> Result<()> {
@@ -431,40 +976,17 @@ impl<S: Storage> Pager<S> {
         Ok(())
     }
 
-    fn page_crc(id: PageId, payload: &[u8]) -> u32 {
-        let mut h = crc32fast::Hasher::new();
-        h.update(&id.to_le_bytes());
-        h.update(payload);
-        h.finalize()
-    }
-
     /// Writes `payload` to page `id`. Shorter payloads are zero-padded.
     pub fn write_page(&self, id: PageId, payload: &[u8]) -> Result<()> {
-        self.check_poisoned()?;
         self.check_id(id)?;
-        if payload.len() > self.payload_size() {
-            return Err(Error::InvalidArgument("payload larger than a page"));
-        }
-        let mut page = vec![0u8; self.page_size()];
-        page[..payload.len()].copy_from_slice(payload);
-        let (body, crc) = page.split_at_mut(self.payload_size());
-        crc.copy_from_slice(&Self::page_crc(id, body).to_le_bytes());
-        self.mutate(|s| s.write_at(id * self.page_size() as u64, &page))
+        self.io.write_page(id, payload)
     }
 
     /// Reads page `id` and verifies its checksum. Returns the payload.
     pub fn read_page(&self, id: PageId) -> Result<Vec<u8>> {
         self.check_poisoned()?;
         self.check_id(id)?;
-        let mut page = vec![0u8; self.page_size()];
-        self.storage
-            .read_at(id * self.page_size() as u64, &mut page)?;
-        let stored = u32::from_le_bytes(page[self.payload_size()..].try_into().unwrap());
-        page.truncate(self.payload_size());
-        if Self::page_crc(id, &page) != stored {
-            return Err(corrupt(format!("checksum mismatch on page {id}")));
-        }
-        Ok(page)
+        self.io.read_page(id)
     }
 
     /// Durably commits every page written so far, with `root` as the new tree
@@ -485,6 +1007,7 @@ impl<S: Storage> Pager<S> {
         if root != 0 && self.is_free(root) {
             return Err(Error::InvalidArgument("root page is free"));
         }
+        self.write_unit_table()?;
 
         // After this commit, the old chain's pages are free too. Like other
         // pending pages, they must not host the new chain: the last commit
@@ -492,6 +1015,8 @@ impl<S: Storage> Pager<S> {
         let mut reusable = self.free.clone();
         let mut entries: Vec<PageId> = self.pending.iter().copied().collect();
         entries.extend(&self.freelist_pages);
+        // Limbo pages are free on disk: no reader survives a reopen.
+        entries.extend(self.limbo.keys());
 
         // Choose pages for the new chain. Taking a free page also removes it
         // from the list, so recompute how many are needed after each one.
@@ -522,6 +1047,13 @@ impl<S: Storage> Pager<S> {
             self.write_page(id, &page)?;
         }
 
+        // A page at the end can be allocated and freed in one transaction
+        // without ever being written. The file must still cover every page
+        // the header counts, or the next open refuses it.
+        let needed = self.page_count * self.page_size() as u64;
+        if self.storage().size()? < needed {
+            self.mutate(|s| s.set_size(needed))?;
+        }
         self.mutate(|s| s.sync())?;
         let next = Header {
             page_size: self.header.page_size,
@@ -532,6 +1064,7 @@ impl<S: Storage> Pager<S> {
             free_count: entries.len() as u64,
             db_id: self.header.db_id,
             checkpoint_txn,
+            units: self.unit_dir_pages.first().copied().unwrap_or(0),
         };
         let slot = (next.sequence % 2) as usize;
         // If either step fails, the new header may or may not be on disk, so
@@ -543,10 +1076,90 @@ impl<S: Storage> Pager<S> {
 
         self.header = next;
         self.committed_free = entries.into_iter().collect();
-        self.free = self.committed_free.clone();
+        self.free = &self.committed_free - &self.limbo.keys().copied().collect();
+        for (_, since_commit) in self.limbo.values_mut() {
+            *since_commit = false;
+        }
         self.pending.clear();
         self.allocated.clear();
         self.freelist_pages = chain;
+        // Units pending or allocated in this transaction are ordinary free
+        // or live units now.
+        for id in std::mem::take(&mut self.unit_undo).into_keys() {
+            if let Some(mut page) = self.units.get(&id).cloned() {
+                page.pending = 0;
+                page.allocated = 0;
+                for l in &mut page.limbo {
+                    l.2 = false;
+                }
+                self.put_unit_page(id, Some(page));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrites the unit table pages whose masks changed in this transaction,
+    /// copy-on-write, and then the directory. Old pages are freed: only
+    /// [`Pager::open`] reads them, so no reader needs them.
+    fn write_unit_table(&mut self) -> Result<()> {
+        let live = |p: Option<&UnitPage>| p.map_or(0, |p| p.live);
+        let entries = self.unit_table_entries();
+        let changed: BTreeSet<usize> = self
+            .unit_undo
+            .iter()
+            .filter(|(id, before)| live(before.as_ref()) != live(self.units.get(id)))
+            .map(|(&id, _)| id as usize / entries)
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mask_bytes = self.unit_mask_bytes();
+        let mut page = vec![0u8; self.payload_size()];
+        for i in changed {
+            page.fill(0);
+            let start = (i * entries) as PageId;
+            for (&id, unit_page) in self.units.range(start..start + entries as PageId) {
+                let at = (id - start) as usize * mask_bytes;
+                page[at..at + mask_bytes]
+                    .copy_from_slice(&unit_page.live.to_le_bytes()[..mask_bytes]);
+            }
+            let new = if page.iter().all(|&b| b == 0) {
+                0
+            } else {
+                let id = self.allocate();
+                self.write_page(id, &page)?;
+                id
+            };
+            if self.unit_table.len() <= i {
+                self.unit_table.resize(i + 1, 0);
+            }
+            let old = std::mem::replace(&mut self.unit_table[i], new);
+            if old != 0 {
+                self.free(old)?;
+            }
+        }
+        while self.unit_table.last() == Some(&0) {
+            self.unit_table.pop();
+        }
+        // The directory.
+        let capacity = self.freelist_capacity();
+        let chain: Vec<PageId> = (0..self.unit_table.len().div_ceil(capacity))
+            .map(|_| self.allocate())
+            .collect();
+        for (i, &id) in chain.iter().enumerate() {
+            let ids =
+                &self.unit_table[i * capacity..((i + 1) * capacity).min(self.unit_table.len())];
+            page.fill(0);
+            page[0..8].copy_from_slice(&chain.get(i + 1).copied().unwrap_or(0).to_le_bytes());
+            page[8..12].copy_from_slice(&(ids.len() as u32).to_le_bytes());
+            for (slot, id) in page[FREELIST_PAGE_HEADER..].chunks_exact_mut(8).zip(ids) {
+                slot.copy_from_slice(&id.to_le_bytes());
+            }
+            self.write_page(id, &page)?;
+        }
+        for old in std::mem::replace(&mut self.unit_dir_pages, chain) {
+            self.free(old)?;
+        }
         Ok(())
     }
 }
@@ -557,7 +1170,120 @@ mod tests {
     use crate::storage::vfs::MemStorage;
 
     fn reopen(p: Pager<MemStorage>) -> Result<Pager<MemStorage>> {
-        Pager::open(MemStorage::from_vec(p.storage.to_vec()))
+        Pager::open(MemStorage::from_vec(p.storage().to_vec()))
+    }
+
+    #[test]
+    fn limbo_pages_wait_for_readers() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let (a, b, c) = (p.allocate(), p.allocate(), p.allocate());
+        for id in [a, b, c] {
+            p.write_page(id, b"data").unwrap();
+        }
+        p.commit(a).unwrap();
+        // A reader from epoch 4 may still use `b`; `c` is freed at epoch 7.
+        p.free_deferred(b, 5).unwrap();
+        p.free_deferred(c, 7).unwrap();
+        assert!(p.is_free(b) && p.in_limbo(b));
+        assert!(p.free_deferred(b, 9).is_err(), "already freed");
+        assert_eq!(
+            p.reclaim(4),
+            Vec::<PageId>::new(),
+            "the epoch 4 reader is alive"
+        );
+        assert_eq!(p.reclaim(5), vec![b]);
+        assert!(
+            p.is_free(b) && !p.in_limbo(b),
+            "pending: the last commit uses it"
+        );
+
+        // A commit records limbo pages as free on disk, but keeps them out
+        // of use until reclaimed.
+        p.commit(a).unwrap();
+        assert!(p.in_limbo(c));
+        for _ in 0..4 {
+            assert_ne!(p.allocate(), c);
+        }
+        p.rollback();
+        assert!(p.in_limbo(c), "rollback keeps limbo from earlier commits");
+        assert_eq!(p.reclaim(u64::MAX), vec![c]);
+        assert_eq!(p.allocate(), b, "reusable after the commit");
+        assert_eq!(p.allocate(), c, "reusable once reclaimed");
+        p.rollback();
+        let reopened = reopen(p).unwrap();
+        assert!(reopened.is_free(b) && reopened.is_free(c) && !reopened.in_limbo(c));
+    }
+
+    #[test]
+    fn rollback_forgets_limbo_pages_freed_since_the_commit() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let (a, b) = (p.allocate(), p.allocate());
+        p.write_page(a, b"root").unwrap();
+        p.write_page(b, b"leaf").unwrap();
+        p.commit(a).unwrap();
+        p.free_deferred(b, 1).unwrap();
+        p.rollback();
+        assert!(!p.is_free(b));
+        assert_eq!(p.free_page_count(), 0);
+    }
+
+    #[test]
+    fn a_free_list_with_no_entries_is_a_valid_commit() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let a = p.allocate();
+        let b = p.allocate();
+        p.write_page(a, b"root").unwrap();
+        // `b` is the only free page, so it becomes the free list's own page
+        // and the list holds nothing.
+        p.free(b).unwrap();
+        p.commit(a).unwrap();
+        assert_eq!((p.free_page_count(), p.freelist_page_count()), (0, 1));
+        let mut p = reopen(p).unwrap();
+        assert_eq!(p.header().root, a, "the commit survives the reopen");
+        assert_eq!(p.header().sequence, 1);
+        // The next commit retires that chain normally.
+        let c = p.allocate();
+        p.write_page(c, b"next").unwrap();
+        p.commit(c).unwrap();
+        let p = reopen(p).unwrap();
+        assert_eq!(p.header().root, c);
+        // Nothing leaked: the header, `a` and `c`, and free-list pages.
+        assert_eq!(
+            p.page_count() as usize,
+            1 + 2 + p.free_page_count() + p.freelist_page_count()
+        );
+    }
+
+    #[test]
+    fn a_header_with_a_valid_checksum_but_bad_contents_is_not_skipped() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let a = p.allocate();
+        p.write_page(a, b"root").unwrap();
+        p.commit(a).unwrap(); // sequence 1, in slot 1
+        let mut image = p.storage().to_vec();
+        let slot = &mut image[SLOT_SIZE..SLOT_SIZE + HEADER_LEN];
+        slot[32..40].copy_from_slice(&99u64.to_le_bytes()); // root past page_count
+        let crc = crc32fast::hash(&slot[..HEADER_LEN - CHECKSUM_LEN]);
+        slot[HEADER_LEN - CHECKSUM_LEN..].copy_from_slice(&crc.to_le_bytes());
+        let err = Pager::open(MemStorage::from_vec(image)).err().unwrap();
+        assert!(matches!(err, Error::Corrupt(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_never_written_page_at_the_end_still_counts() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let a = p.allocate();
+        let b = p.allocate();
+        let c = p.allocate();
+        p.write_page(a, b"root").unwrap();
+        // Allocated and freed, never written. The free list takes `b`, so
+        // `c`, the last page, stays unwritten.
+        p.free(b).unwrap();
+        p.free(c).unwrap();
+        p.commit(a).unwrap();
+        let p = reopen(p).unwrap();
+        assert!(p.is_free(c));
+        assert_eq!(&p.read_page(a).unwrap()[..4], b"root");
     }
 
     fn empty_header() -> Header {
@@ -570,7 +1296,172 @@ mod tests {
             free_count: 0,
             db_id: 7,
             checkpoint_txn: 0,
+            units: 0,
         }
+    }
+
+    /// Every page is the header, live (as the caller says), a unit page,
+    /// free, or metadata.
+    fn assert_accounted(p: &Pager<MemStorage>, live: usize) {
+        assert_eq!(
+            p.page_count() as usize,
+            1 + live + p.unit_pages().count() + p.free_page_count() + p.meta_page_count()
+        );
+    }
+
+    /// Allocates `n` units, which must come as one run.
+    fn take(p: &mut Pager<MemStorage>, n: u32) -> UnitRun {
+        let runs = p.allocate_units(n);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs[0]
+    }
+
+    fn run(page: PageId, unit: u32, units: u32) -> UnitRun {
+        UnitRun { page, unit, units }
+    }
+
+    #[test]
+    fn units_pack_values_and_survive_reopen() {
+        let mut p = Pager::create(MemStorage::new(), DEFAULT_PAGE_SIZE).unwrap();
+        assert_eq!(p.units_per_page(), 8);
+        let a = take(&mut p, 3);
+        let b = take(&mut p, 1);
+        assert_eq!((a.unit, b), (0, run(a.page, 3, 1)), "same page");
+        // No page has 8 free units in a row: the 4 left in `a`'s page are
+        // used first, and the rest goes to a new page.
+        let c = p.allocate_units(8);
+        assert_eq!(c[0], run(a.page, 4, 4));
+        assert_eq!((c[1].unit, c[1].units), (0, 4));
+        assert_ne!(c[1].page, a.page);
+        p.write_units(a, &[1; 1500]).unwrap();
+        p.write_units(b, &[2; 512]).unwrap();
+        p.write_units(c[0], &[3; 2048]).unwrap();
+        p.write_units(c[1], &[4; 1000]).unwrap();
+        assert!(p.write_units(b, &[2; 513]).is_err(), "longer than the run");
+        p.commit(0).unwrap();
+        assert_accounted(&p, 0);
+
+        let mut p = reopen(p).unwrap();
+        let pages: Vec<_> = p.unit_pages().collect();
+        assert_eq!(pages, vec![(a.page, 0xff), (c[1].page, 0x0f)]);
+        assert_eq!(p.io().read_units(a.page, 0, 1500).unwrap(), vec![1; 1500]);
+        assert_eq!(p.io().read_units(a.page, 3, 512).unwrap(), vec![2; 512]);
+        assert_eq!(p.io().read_units(a.page, 4, 2048).unwrap(), vec![3; 2048]);
+        assert_eq!(
+            p.io().read_units(c[1].page, 0, 1000).unwrap(),
+            vec![4; 1000]
+        );
+        // The units left in a page are used before a new page.
+        assert_eq!(take(&mut p, 4), run(c[1].page, 4, 4));
+        assert!(
+            p.write_units(a, b"x").is_err(),
+            "live units of the last commit"
+        );
+        assert_accounted(&p, 0);
+    }
+
+    #[test]
+    fn freed_units_wait_for_the_commit_and_for_readers() {
+        let mut p = Pager::create(MemStorage::new(), DEFAULT_PAGE_SIZE).unwrap();
+        let a = take(&mut p, 2); // units 0-1
+        let _keep = take(&mut p, 1); // unit 2
+        p.commit(0).unwrap();
+        // Freed while a reader of epoch 3 may read them.
+        p.free_units_deferred(a, 4).unwrap();
+        assert!(p.free_units_deferred(a, 4).is_err(), "already freed");
+        assert_eq!(take(&mut p, 2), run(a.page, 3, 2), "in limbo: not reused");
+        p.reclaim(3);
+        assert_eq!(take(&mut p, 2), run(a.page, 5, 2), "the reader is alive");
+        p.reclaim(4);
+        assert_eq!(take(&mut p, 1), run(a.page, 7, 1));
+        assert_ne!(take(&mut p, 1).page, a.page, "pending until the commit");
+        p.commit(0).unwrap();
+        assert_eq!(take(&mut p, 2), run(a.page, 0, 2), "free after the commit");
+    }
+
+    #[test]
+    fn units_allocated_and_freed_in_one_transaction_are_reusable() {
+        let mut p = Pager::create(MemStorage::new(), DEFAULT_PAGE_SIZE).unwrap();
+        let a = take(&mut p, 2);
+        let b = take(&mut p, 2);
+        p.free_units_deferred(a, 1).unwrap();
+        p.reclaim(u64::MAX);
+        assert_eq!(take(&mut p, 2), a);
+        // Its last unit freed, the page is free, and reusable at once.
+        p.free_units_deferred(a, 1).unwrap();
+        p.free_units_deferred(b, 1).unwrap();
+        assert!(p.is_free(a.page));
+        p.reclaim(u64::MAX);
+        assert_eq!(p.allocate(), a.page);
+    }
+
+    #[test]
+    fn freeing_the_last_unit_frees_the_page() {
+        let mut p = Pager::create(MemStorage::new(), DEFAULT_PAGE_SIZE).unwrap();
+        let a = take(&mut p, 2);
+        let b = take(&mut p, 2);
+        assert_eq!(a.page, b.page);
+        p.commit(0).unwrap();
+        p.free_units_deferred(a, 1).unwrap();
+        assert!(!p.is_free(a.page));
+        p.free_units_deferred(b, 1).unwrap();
+        assert!(p.is_free(a.page) && p.unit_pages().count() == 0);
+        p.reclaim(u64::MAX);
+        p.commit(0).unwrap();
+        assert_accounted(&p, 0);
+        let p = reopen(p).unwrap();
+        assert_eq!(p.unit_pages().count(), 0);
+        assert_eq!(
+            p.meta_page_count(),
+            p.freelist_page_count(),
+            "no unit table left"
+        );
+        assert!(p.is_free(a.page));
+    }
+
+    #[test]
+    fn rollback_restores_units() {
+        let mut p = Pager::create(MemStorage::new(), DEFAULT_PAGE_SIZE).unwrap();
+        let a = take(&mut p, 1);
+        p.commit(0).unwrap();
+        p.free_units_deferred(a, 1).unwrap();
+        let _ = p.allocate_units(4);
+        p.rollback();
+        assert_eq!(p.unit_pages().collect::<Vec<_>>(), vec![(a.page, 1)]);
+        assert!(!p.is_free(a.page));
+        assert_accounted(&p, 0);
+    }
+
+    #[test]
+    fn a_damaged_unit_table_is_rejected() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let a = take(&mut p, 1).page;
+        let keep = p.allocate();
+        p.write_page(keep, b"root").unwrap();
+        p.commit(keep).unwrap();
+        let table = p.unit_table[0];
+        let image = p.storage().to_vec();
+        let damaged = |mask: u8, page_offset: usize| {
+            let mut bytes = image.clone();
+            let page = table as usize * MIN_PAGE_SIZE as usize;
+            let mut payload = bytes[page..page + MIN_PAGE_SIZE as usize - CHECKSUM_LEN].to_vec();
+            payload[page_offset] = mask;
+            let crc = PageIo::<MemStorage>::page_crc(table, &payload);
+            bytes[page..page + payload.len()].copy_from_slice(&payload);
+            bytes[page + payload.len()..page + MIN_PAGE_SIZE as usize]
+                .copy_from_slice(&crc.to_le_bytes());
+            Pager::open(MemStorage::from_vec(bytes))
+        };
+        assert!(damaged(0b01, a as usize).is_ok(), "the original");
+        // 1 KiB pages have 2 units: bit 2 does not exist.
+        assert!(matches!(damaged(0b100, a as usize), Err(Error::Corrupt(_))));
+        // The root is not a unit page.
+        assert!(matches!(
+            damaged(0b01, keep as usize),
+            Err(Error::Corrupt(_))
+        ));
+        // Nor is page 0.
+        assert!(matches!(damaged(0b01, 0), Err(Error::Corrupt(_))));
     }
 
     #[test]
@@ -615,15 +1506,15 @@ mod tests {
 
         // Flip one bit in page a.
         let mut byte = [0u8];
-        p.storage.read_at(a * ps + 1, &mut byte).unwrap();
-        p.storage.write_at(a * ps + 1, &[byte[0] ^ 1]).unwrap();
+        p.storage().read_at(a * ps + 1, &mut byte).unwrap();
+        p.storage().write_at(a * ps + 1, &[byte[0] ^ 1]).unwrap();
         assert!(matches!(p.read_page(a), Err(Error::Corrupt(_))));
 
         // Copy page a's bytes, checksum and all, over page b.
         p.write_page(a, b"aaa").unwrap();
         let mut page = vec![0u8; ps as usize];
-        p.storage.read_at(a * ps, &mut page).unwrap();
-        p.storage.write_at(b * ps, &page).unwrap();
+        p.storage().read_at(a * ps, &mut page).unwrap();
+        p.storage().write_at(b * ps, &page).unwrap();
         assert!(matches!(p.read_page(b), Err(Error::Corrupt(_))));
     }
 
@@ -638,7 +1529,7 @@ mod tests {
         p.commit(b).unwrap(); // sequence 2, slot A
 
         // Tear slot A (the newest) as if the crash hit mid-write.
-        p.storage.write_at(20, &[0xFF; 8]).unwrap();
+        p.storage().write_at(20, &[0xFF; 8]).unwrap();
         let p = reopen(p).unwrap();
         assert_eq!(p.header().sequence, 1);
         assert_eq!(p.header().root, a);
@@ -656,7 +1547,7 @@ mod tests {
         ));
 
         let p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
-        let mut bytes = p.storage.to_vec();
+        let mut bytes = p.storage().to_vec();
         bytes[20] ^= 1;
         bytes[SLOT_SIZE + 20] ^= 1;
         assert!(matches!(
@@ -827,7 +1718,7 @@ mod tests {
                 page[12 + 8 * i..20 + 8 * i].copy_from_slice(&id.to_le_bytes());
             }
             p.write_page(head, &page).unwrap();
-            Pager::open(MemStorage::from_vec(p.storage.to_vec()))
+            Pager::open(MemStorage::from_vec(p.storage().to_vec()))
         };
         assert!(
             tamper(&[ids[1], ids[2]], 0).is_ok(),
@@ -849,6 +1740,6 @@ mod tests {
     }
 
     fn reopen_ref(p: &Pager<MemStorage>) -> Pager<MemStorage> {
-        Pager::open(MemStorage::from_vec(p.storage.to_vec())).unwrap()
+        Pager::open(MemStorage::from_vec(p.storage().to_vec())).unwrap()
     }
 }

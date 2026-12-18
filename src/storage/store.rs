@@ -36,14 +36,39 @@
 //! snapshot held open for a long time postpones checkpoints and lets the log
 //! grow, as with SQLite's WAL.
 //!
-//! Readers never wait for transactions. They do wait briefly while a fold
-//! applies versions to the tree (microseconds), and during a checkpoint
-//! (one sync of the database file).
+//! # Readers never wait
+//!
+//! The tree is persistent (see [`crate::storage::betree`]): a fold or a
+//! checkpoint builds the new tree beside the old one, under the writers'
+//! tree lock, and then **publishes** it by swapping one `Arc`. A read takes
+//! the published tree and reads it with no lock held, so it never waits for
+//! a fold's tree work or a checkpoint's I/O. The one thing it can wait for
+//! is the brief, in-memory removal of folded versions from the overlay.
+//!
+//! Two rules keep that wait short:
+//! - **Readers never free trees.** A published tree that is replaced goes to
+//!   a retired list, and the writers free it once no reader holds it. If a
+//!   reader dropped the last reference, it would free every node the newer
+//!   tree no longer shares, tens of milliseconds after a large fold, with
+//!   its snapshot still holding the next fold back.
+//! - **Commits fold in batches** of [`FOLD_BATCH`] transactions. Copying a
+//!   path costs a node per level, so folding at every commit would copy the
+//!   same root on every commit. A fold also applies its changes in one
+//!   [`BeTree::write_batch`], so each node on the way is rebuilt once per
+//!   fold, not once per change. Reads find the unfolded versions in the
+//!   overlay, so batching changes nothing they see. Checkpoints fold
+//!   everything.
+//!
+//! A fold publishes the new tree before it removes the folded versions from
+//! the overlay, and a read checks the overlay before it takes the tree. So a
+//! read that no longer finds a version in the overlay is sure to find the
+//! tree that holds it.
 //!
 //! # Recovery
 //!
 //! [`Store::open`] opens the tree at its last checkpoint, replays the log
-//! records after it, checkpoints them, and resets the log. A crash at any
+//! records after it (in batches of several thousand changes), checkpoints
+//! them, and resets the log. A crash at any
 //! point leaves a prefix of the committed transactions, never part of one:
 //! every acknowledged transaction under [`Durability::Full`], and every one
 //! up to the last sync under the other modes.
@@ -57,11 +82,13 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::storage::betree::{BeTree, DEFAULT_CACHE_PAGES};
+use crate::storage::betree::{BeTree, DEFAULT_CACHE_PAGES, TreeSnapshot, as_slice};
 use crate::storage::format::DEFAULT_PAGE_SIZE;
 use crate::storage::log::{Change, Log};
 use crate::storage::mvcc::{Snapshots, Versions};
@@ -77,9 +104,14 @@ pub enum Durability {
     /// visible. Every acknowledged commit survives a crash. Concurrent
     /// commits share syncs (group commit).
     Full,
-    /// Sync the log at a commit when the last sync is at least this old, and
-    /// on [`Store::sync`], checkpoints and close. A crash loses at most the
-    /// commits since the last sync, and never part of one.
+    /// Sync the log in the background, at most this long after each commit,
+    /// and on [`Store::sync`], checkpoints, close and drop. Commits never
+    /// wait for a sync. A crash loses at most the commits of the last
+    /// interval (plus one sync's duration), and never part of one.
+    ///
+    /// Where threads are unavailable (WebAssembly in browsers), a commit
+    /// syncs instead when the last sync is at least this old, so the last
+    /// commits stay unsynced until the next commit, sync or close.
     Batched(Duration),
     /// Never sync the log; only checkpoints sync. For data that can be
     /// rebuilt. A crash still never leaves part of a transaction.
@@ -112,14 +144,26 @@ impl Default for Options {
 }
 
 // Locks are always taken in this order, and readers never hold two at once:
-// commit, snapshots, tree, versions. That rules out deadlocks.
+// commit, snapshots, tree, versions, view. That rules out deadlocks. Readers
+// only ever take `versions` and `view`, each for a moment.
 
 /// An ordered key-value store with snapshot reads and atomic, durable,
 /// optimistic write transactions.
 pub struct Store<D: Storage, L: Storage> {
-    /// The state as of the fold point `folded`.
-    tree: RwLock<BeTree<D>>,
-    log: Log<L>,
+    /// The tree as of the fold point `folded`. Only writers lock it: folds
+    /// and checkpoints.
+    tree: Mutex<BeTree<D>>,
+    /// The latest published snapshot of `tree`, which readers read.
+    view: RwLock<Arc<TreeSnapshot<D>>>,
+    /// Published trees since replaced that a reader may still hold. Only
+    /// writers free them (see "Readers never wait").
+    retired: Mutex<Vec<Arc<TreeSnapshot<D>>>>,
+    /// The transaction the database file holds, as of the last checkpoint.
+    checkpointed: AtomicU64,
+    /// Shared with the sync timer's thread.
+    log: Arc<Log<L>>,
+    /// Background syncs for [`Durability::Batched`].
+    timer: Option<SyncTimer>,
     /// Versions of the transactions after the fold point.
     versions: RwLock<Versions>,
     snapshots: Mutex<Snapshots>,
@@ -135,7 +179,7 @@ pub struct Store<D: Storage, L: Storage> {
     last_sync: Mutex<Instant>,
     options: Options,
     max_key_len: usize,
-    max_entry_len: usize,
+    max_value_len: usize,
     poisoned: AtomicBool,
 }
 
@@ -165,7 +209,7 @@ impl Store<FileStorage, FileStorage> {
     }
 }
 
-impl<D: Storage, L: Storage> Store<D, L> {
+impl<D: Storage, L: Storage + 'static> Store<D, L> {
     /// Opens the database in `db` with its log in `log`, recovering from a
     /// crash if needed. An empty `db` creates a new database (and discards
     /// whatever `log` holds).
@@ -189,20 +233,34 @@ impl<D: Storage, L: Storage> Store<D, L> {
         };
 
         let mut last_txn = header.checkpoint_txn;
+        let mut batch = Vec::new();
         for (txn, changes) in replay {
-            apply(&mut tree, &changes)?;
+            batch.extend(changes);
             last_txn = txn;
+            if batch.len() >= REPLAY_BATCH {
+                apply(&mut tree, std::mem::take(&mut batch))?;
+            }
         }
+        apply(&mut tree, batch)?;
         if last_txn != header.checkpoint_txn {
             tree.commit_checkpoint(last_txn)?;
         }
         log.ensure_fresh(last_txn)?;
+        let log = Arc::new(log);
+        let timer = match options.durability {
+            Durability::Batched(_) => SyncTimer::start(log.clone()),
+            _ => None,
+        };
 
         Ok(Store {
             max_key_len: tree.max_key_len(),
-            max_entry_len: tree.max_entry_len(),
-            tree: RwLock::new(tree),
+            max_value_len: tree.max_value_len(),
+            view: RwLock::new(Arc::new(tree.snapshot())),
+            retired: Mutex::new(Vec::new()),
+            checkpointed: AtomicU64::new(last_txn),
+            tree: Mutex::new(tree),
             log,
+            timer,
             versions: RwLock::default(),
             snapshots: Mutex::default(),
             commit: Mutex::new(last_txn),
@@ -214,9 +272,12 @@ impl<D: Storage, L: Storage> Store<D, L> {
             poisoned: AtomicBool::new(false),
         })
     }
+}
 
+impl<D: Storage, L: Storage> Store<D, L> {
     fn check_poisoned(&self) -> Result<()> {
-        if self.poisoned.load(Ordering::Acquire) {
+        // The log is poisoned on its own when a background sync fails.
+        if self.poisoned.load(Ordering::Acquire) || self.log.is_poisoned() {
             return Err(Error::Poisoned);
         }
         Ok(())
@@ -270,19 +331,66 @@ impl<D: Storage, L: Storage> Store<D, L> {
         if let Some(decided) = read(&self.versions).read(key, snapshot) {
             return Ok(decided);
         }
-        read(&self.tree).get(key)
+        self.view().get(key)
     }
 
-    fn range_at(
+    /// The first part of a range at `snapshot`, and where the rest starts.
+    /// Takes each lock briefly, overlay first, like `get_at`, so iterators
+    /// hold no lock between chunks.
+    fn chunk_at(
         &self,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         snapshot: u64,
-    ) -> Result<Vec<(Key, Val)>> {
+    ) -> Result<StoreChunk> {
         self.check_poisoned()?;
-        let overlay = read(&self.versions).range(start, end, snapshot);
-        let base = read(&self.tree).range(start, end)?;
-        Ok(merge(base, overlay))
+        let (mut overlay, truncated) =
+            read(&self.versions).range(start, end, snapshot, OVERLAY_CHUNK);
+        // A cut-short overlay slice only covers keys up to its last one.
+        let overlay_end = if truncated {
+            overlay.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        let tree_end = match &overlay_end {
+            Some(k) => Bound::Included(k.as_slice()),
+            None => end,
+        };
+        let chunk = self.view().range_chunk(start, tree_end)?;
+        // The chunk covers keys up to whichever part ends first.
+        let rest = match (chunk.rest, overlay_end) {
+            (Some(hi), _) => {
+                overlay.retain(|(k, _)| *k < hi);
+                Some(Bound::Included(hi))
+            }
+            (None, Some(last)) => Some(Bound::Excluded(last)),
+            (None, None) => None,
+        };
+        Ok((merge(chunk.entries, overlay), rest))
+    }
+
+    fn iter_at<'a>(
+        &'a self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+        writes: &'a BTreeMap<Key, Option<Val>>,
+    ) -> Iter<'a, D, L> {
+        let empty = crate::storage::is_empty_range(start, end);
+        Iter {
+            store: self,
+            snapshot,
+            base: Vec::new().into_iter().peekable(),
+            next: (!empty).then(|| start.map(<[u8]>::to_vec)),
+            end: end.map(<[u8]>::to_vec),
+            own: if empty { &NO_WRITES } else { writes }
+                .range::<[u8], _>(if empty {
+                    (Bound::Unbounded, Bound::Unbounded)
+                } else {
+                    (start, end)
+                })
+                .peekable(),
+        }
     }
 
     // ---- writes ----
@@ -352,17 +460,24 @@ impl<D: Storage, L: Storage> Store<D, L> {
                 }
                 Durability::Batched(every) => {
                     self.visible.fetch_max(txn, Ordering::AcqRel);
-                    let mut last_sync = lock(&self.last_sync);
-                    if last_sync.elapsed() >= every {
-                        self.log.sync_all()?;
-                        *last_sync = Instant::now();
+                    match &self.timer {
+                        Some(timer) => timer.schedule(every),
+                        None => {
+                            let mut last_sync = lock(&self.last_sync);
+                            if last_sync.elapsed() >= every {
+                                self.log.sync_all()?;
+                                *last_sync = Instant::now();
+                            }
+                        }
                     }
                 }
                 Durability::NoSync => {
                     self.visible.fetch_max(txn, Ordering::AcqRel);
                 }
             }
-            self.fold()?;
+            if read(&self.versions).txn_count() >= FOLD_BATCH {
+                self.fold()?;
+            }
             if self.log.records_len() >= self.options.checkpoint_bytes {
                 self.checkpoint_inner()?;
             }
@@ -394,14 +509,38 @@ impl<D: Storage, L: Storage> Store<D, L> {
         if limit <= self.folded.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut tree = write(&self.tree);
-        // Hold the overlay until the tree has the versions, so no reader
-        // finds them in neither place.
-        let mut versions = write(&self.versions);
-        let changes = versions.drain_through(limit);
-        apply(&mut tree, &changes)?;
-        self.folded.fetch_max(limit, Ordering::AcqRel);
+        let mut tree = lock(&self.tree);
+        if limit <= self.folded.load(Ordering::Acquire) {
+            return Ok(()); // another fold got here first
+        }
+        // Build the new tree while readers keep reading the published one.
+        let changes = read(&self.versions).collect_through(limit);
+        apply(&mut tree, changes)?;
+        self.publish(&tree);
+        self.folded.store(limit, Ordering::Release);
+        // Only now that the tree holding them is published can the versions
+        // leave the overlay: a reader that misses them there finds the tree.
+        let drained = write(&self.versions).drain_through(limit);
+        // Free the folded values after the lock is released.
+        drop(drained);
         Ok(())
+    }
+
+    /// Makes readers read the tree as it is now.
+    fn publish(&self, tree: &BeTree<D>) {
+        let snapshot = Arc::new(tree.snapshot());
+        let old = std::mem::replace(&mut *write(&self.view), snapshot);
+        // Retired trees are freed here, never by a reader. A retired tree is
+        // out of `view`, so no reader can take a new reference to it: once
+        // this list holds the only one, no reader holds it.
+        let mut retired = lock(&self.retired);
+        retired.push(old);
+        retired.retain(|tree| Arc::strong_count(tree) > 1);
+    }
+
+    /// The published tree. Reading it takes no lock.
+    fn view(&self) -> Arc<TreeSnapshot<D>> {
+        read(&self.view).clone()
     }
 
     /// Makes every commit so far durable and visible.
@@ -432,7 +571,14 @@ impl<D: Storage, L: Storage> Store<D, L> {
         if self.folded.load(Ordering::Acquire) < *last_txn {
             return Ok(false);
         }
-        write(&self.tree).commit_checkpoint(*last_txn)?;
+        {
+            let mut tree = lock(&self.tree);
+            tree.commit_checkpoint(*last_txn)?;
+            // The same data, now read from pages: the nodes it held in
+            // memory can go once readers drop the old snapshot.
+            self.publish(&tree);
+        }
+        self.checkpointed.store(*last_txn, Ordering::Release);
         self.log.reset(*last_txn).map(|_| true)
     }
 
@@ -456,7 +602,7 @@ impl<D: Storage, L: Storage> Store<D, L> {
 
     /// The last transaction known to survive a crash.
     pub fn durable_txn(&self) -> u64 {
-        let checkpoint = read(&self.tree).pager().header().checkpoint_txn;
+        let checkpoint = self.checkpointed.load(Ordering::Acquire);
         self.log.durable_txn().max(checkpoint)
     }
 
@@ -471,10 +617,10 @@ impl<D: Storage, L: Storage> Store<D, L> {
     }
 
     /// The tree, as of the fold point. For inspection and tests. Drop the
-    /// guard before committing or checkpointing: both may need to write the
-    /// tree, and would wait for it forever.
-    pub fn tree(&self) -> RwLockReadGuard<'_, BeTree<D>> {
-        read(&self.tree)
+    /// guard before committing or checkpointing: both need the tree, and
+    /// would wait for it forever. Readers do not need it.
+    pub fn tree(&self) -> MutexGuard<'_, BeTree<D>> {
+        lock(&self.tree)
     }
 
     pub fn log(&self) -> &Log<L> {
@@ -482,14 +628,187 @@ impl<D: Storage, L: Storage> Store<D, L> {
     }
 }
 
-fn apply<D: Storage>(tree: &mut BeTree<D>, changes: &[Change]) -> Result<()> {
-    for (key, value) in changes {
-        match value {
-            Some(v) => tree.put(key, v)?,
-            None => tree.delete(key)?,
+fn apply<D: Storage>(tree: &mut BeTree<D>, changes: Vec<Change>) -> Result<()> {
+    tree.write_batch(changes)
+}
+
+/// Entries of one range chunk, and where the rest of the range starts.
+type StoreChunk = (Vec<(Key, Val)>, Option<Bound<Key>>);
+
+/// Syncs the log in the background for [`Durability::Batched`]. A commit
+/// marks a sync due one interval later, unless one is due already, and the
+/// thread performs it then. Dropping the timer performs a due sync at once.
+struct SyncTimer {
+    shared: Arc<TimerShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct TimerShared {
+    state: Mutex<TimerState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct TimerState {
+    /// When the oldest unsynced commit must be synced by.
+    due: Option<Instant>,
+    stop: bool,
+}
+
+impl SyncTimer {
+    /// Starts the thread, or returns `None` where threads are unavailable.
+    fn start<L: Storage + 'static>(log: Arc<Log<L>>) -> Option<Self> {
+        let shared = Arc::new(TimerShared {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        });
+        let thread = std::thread::Builder::new()
+            .name("pathdb-log-sync".into())
+            .spawn({
+                let shared = shared.clone();
+                move || shared.run(&log)
+            })
+            .ok()?;
+        Some(SyncTimer {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Asks for a sync within `every`, unless one is due sooner.
+    fn schedule(&self, every: Duration) {
+        let mut state = lock(&self.shared.state);
+        if state.due.is_none() {
+            state.due = Some(Instant::now() + every);
+            self.shared.wake.notify_one();
         }
     }
-    Ok(())
+}
+
+impl TimerShared {
+    fn run<L: Storage>(&self, log: &Log<L>) {
+        loop {
+            let mut state = lock(&self.state);
+            let stopping = loop {
+                if state.stop {
+                    break true;
+                }
+                match state.due {
+                    None => {
+                        state = self
+                            .wake
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    Some(due) => {
+                        let now = Instant::now();
+                        if now >= due {
+                            break false;
+                        }
+                        state = self
+                            .wake
+                            .wait_timeout(state, due - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                }
+            };
+            // Commits from now on schedule the next sync. This one covers
+            // every commit appended before it starts.
+            let due = state.due.take().is_some();
+            drop(state);
+            // A failed sync poisons the log, and with it the store: stop.
+            if due && log.sync_all().is_err() || stopping {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for SyncTimer {
+    fn drop(&mut self) {
+        lock(&self.shared.state).stop = true;
+        self.shared.wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Transactions a commit leaves in the overlay before it folds them into
+/// the tree (see "Readers never wait").
+pub const FOLD_BATCH: usize = 256;
+
+/// Changes recovery applies to the tree at once. Batches are much cheaper
+/// than single changes (see [`BeTree::write_batch`]).
+const REPLAY_BATCH: usize = 4096;
+
+/// Overlay keys per range chunk, so an iterator never copies a large
+/// overlay at once.
+const OVERLAY_CHUNK: usize = 256;
+
+static NO_WRITES: BTreeMap<Key, Option<Val>> = BTreeMap::new();
+
+/// A streaming range read at a snapshot, from [`ReadTx::iter`] or
+/// [`WriteTx::iter`]. It reads in chunks and holds no lock between them, so
+/// commits, folds and checkpoints proceed while it is open. It sees exactly
+/// its snapshot (plus, for a write transaction, that transaction's changes
+/// as they were when the iterator was made).
+pub struct Iter<'a, D: Storage, L: Storage> {
+    store: &'a Store<D, L>,
+    snapshot: u64,
+    /// The current chunk.
+    base: std::iter::Peekable<std::vec::IntoIter<(Key, Val)>>,
+    /// Where the next chunk starts; `None` once the range is exhausted.
+    next: Option<Bound<Key>>,
+    end: Bound<Key>,
+    /// The write transaction's own changes within the range.
+    own: std::iter::Peekable<std::collections::btree_map::Range<'a, Key, Option<Val>>>,
+}
+
+impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        loop {
+            if self.base.peek().is_none()
+                && let Some(start) = self.next.take()
+            {
+                match self
+                    .store
+                    .chunk_at(as_slice(&start), as_slice(&self.end), self.snapshot)
+                {
+                    Ok((entries, rest)) => {
+                        self.base = entries.into_iter().peekable();
+                        self.next = rest;
+                        continue;
+                    }
+                    Err(e) => {
+                        self.own = NO_WRITES.range::<[u8], _>(..).peekable();
+                        return Some(Err(e));
+                    }
+                }
+            }
+            // The base is empty here only once the range is exhausted.
+            let order = match (self.base.peek(), self.own.peek()) {
+                (None, None) => return None,
+                (Some(_), None) => Less,
+                (None, Some(_)) => Greater,
+                (Some((b, _)), Some((o, _))) => b.cmp(*o),
+            };
+            match order {
+                Less => return self.base.next().map(Ok),
+                Equal => {
+                    self.base.next(); // the transaction's own change wins
+                }
+                Greater => {}
+            }
+            if let Some((k, Some(v))) = self.own.next() {
+                return Some(Ok((k.clone(), v.clone())));
+            } // an own delete hides the key
+        }
+    }
 }
 
 /// Applies sorted overlay entries (`None` deletes) over sorted base entries.
@@ -527,7 +846,12 @@ impl<D: Storage, L: Storage> ReadTx<'_, D, L> {
     }
 
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.store.range_at(start, end, self.snapshot)
+        self.iter(start, end).collect()
+    }
+
+    /// Streams the `(key, value)` pairs within the bounds, in key order.
+    pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
+        self.store.iter_at(start, end, self.snapshot, &NO_WRITES)
     }
 }
 
@@ -558,10 +882,8 @@ impl<D: Storage, L: Storage> WriteTx<'_, D, L> {
         if key.len() > self.store.max_key_len {
             return Err(Error::InvalidArgument("key too long"));
         }
-        if key.len() + value.len() > self.store.max_entry_len {
-            return Err(Error::InvalidArgument(
-                "key and value too large for one page",
-            ));
+        if value.len() > self.store.max_value_len {
+            return Err(Error::InvalidArgument("value too large"));
         }
         self.writes.insert(key.to_vec(), Some(value.to_vec()));
         Ok(())
@@ -582,17 +904,15 @@ impl<D: Storage, L: Storage> WriteTx<'_, D, L> {
 
     /// `(key, value)` pairs within the bounds as this transaction sees them.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let base = self.store.range_at(start, end, self.snapshot())?;
-        let own = if matches!((start, end), (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) if s > e)
-        {
-            Vec::new()
-        } else {
-            self.writes
-                .range::<[u8], _>((start, end))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        };
-        Ok(merge(base, own))
+        self.iter(start, end).collect()
+    }
+
+    /// Streams the `(key, value)` pairs within the bounds as this
+    /// transaction sees them, in key order. The iterator borrows the
+    /// transaction, so it cannot change while the iterator is open.
+    pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
+        self.store
+            .iter_at(start, end, self.snapshot(), &self.writes)
     }
 
     /// Commits atomically and returns the transaction's number. Fails with
@@ -617,6 +937,7 @@ impl<D: Storage, L: Storage> Drop for WriteTx<'_, D, L> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::faulty::{CrashMode, FaultyStorage};
     use crate::storage::format::MIN_PAGE_SIZE;
     use crate::storage::vfs::MemStorage;
 
@@ -640,10 +961,44 @@ mod tests {
         Store::open(db, log, options).unwrap()
     }
 
-    fn put(s: &Store<MemStorage, MemStorage>, k: &[u8], v: &[u8]) -> u64 {
+    fn put<D: Storage, L: Storage>(s: &Store<D, L>, k: &[u8], v: &[u8]) -> u64 {
         let mut tx = s.write().unwrap();
         tx.put(k, v).unwrap();
         tx.commit().unwrap()
+    }
+
+    #[test]
+    fn recovery_replays_logs_longer_than_a_batch() {
+        let s = new_store();
+        let mut model = BTreeMap::new();
+        // Enough changes for several replay batches. Later transactions
+        // overwrite and delete keys of earlier ones, across batch boundaries.
+        for txn in 0..300u32 {
+            let mut tx = s.write().unwrap();
+            for j in 0..40u32 {
+                let key = format!("k{}", (txn * 7 + j * 13) % 2000).into_bytes();
+                if (txn + j) % 5 == 0 {
+                    tx.delete(&key);
+                    model.remove(&key);
+                } else {
+                    let value = format!("{txn}/{j}").into_bytes();
+                    tx.put(&key, &value).unwrap();
+                    model.insert(key, value);
+                }
+            }
+            tx.commit().unwrap();
+        }
+        const { assert!(300 * 40 > 2 * REPLAY_BATCH) };
+        assert_eq!(s.tree().pager().header().checkpoint_txn, 0);
+
+        let s = reopen(&s, options());
+        let all: BTreeMap<_, _> = s
+            .range(Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(all, model);
+        assert_eq!(s.tree().pager().header().checkpoint_txn, 300);
     }
 
     #[test]
@@ -724,8 +1079,17 @@ mod tests {
 
         drop(before);
         drop(after);
-        put(&s, b"other", b"y"); // folds once nothing pins old versions
-        assert_eq!(s.unfolded_txns(), 0);
+        // Once nothing pins old versions, commits fold them in batches.
+        let mut commits = 0;
+        while s.unfolded_txns() > 0 {
+            assert!(
+                s.unfolded_txns() < FOLD_BATCH,
+                "a full batch was not folded"
+            );
+            put(&s, b"other", b"y");
+            commits += 1;
+        }
+        assert_eq!(commits, FOLD_BATCH - 3, "folded before the batch was full");
         assert_eq!(s.get(b"k").unwrap(), Some(b"v2".to_vec()));
     }
 
@@ -841,10 +1205,10 @@ mod tests {
 
     #[test]
     fn checkpoint_and_close_empty_the_log() {
-        let (db, log) = (MemStorage::new(), MemStorage::new());
+        let (db, log) = (MemStorage::new(), Arc::new(MemStorage::new()));
         let records = || log.size().unwrap() - crate::storage::log::RECORDS_START;
 
-        let s = Store::open(&db, &log, options()).unwrap();
+        let s = Store::open(&db, log.clone(), options()).unwrap();
         let mut tx = s.write().unwrap();
         tx.put(b"k", b"v").unwrap();
         tx.commit().unwrap();
@@ -860,7 +1224,7 @@ mod tests {
         s.close().unwrap();
         assert_eq!(records(), 0, "close leaves an empty log");
 
-        let s = Store::open(&db, &log, options()).unwrap();
+        let s = Store::open(&db, log.clone(), options()).unwrap();
         assert_eq!(s.get(b"k").unwrap(), Some(b"w".to_vec()));
         assert_eq!(s.tree().pager().header().checkpoint_txn, 2);
     }
@@ -873,6 +1237,204 @@ mod tests {
         tx.put(b"ok", b"v").unwrap();
         tx.commit().unwrap();
         assert_eq!(s.get(b"ok").unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn large_values_survive_the_log_replay_and_checkpoints() {
+        let big =
+            |seed: u8| -> Vec<u8> { (0..200_000u32).map(|i| (i % 251) as u8 ^ seed).collect() };
+        let s = new_store();
+        put(&s, b"a", &big(1));
+        put(&s, b"b", &big(2));
+        put(&s, b"a", &big(3)); // supersedes the first
+        assert_eq!(s.get(b"a").unwrap(), Some(big(3)));
+
+        let s = reopen(&s, options()); // replays all three into the tree
+        assert_eq!(s.get(b"a").unwrap(), Some(big(3)));
+        assert_eq!(s.get(b"b").unwrap(), Some(big(2)));
+        let mut tx = s.write().unwrap();
+        tx.delete(b"b");
+        tx.commit().unwrap();
+        assert!(s.checkpoint().unwrap());
+        {
+            let tree = s.tree();
+            let stats = tree.check().unwrap();
+            assert_eq!(stats.overflow_values, 1, "{stats:?}");
+            let p = tree.pager();
+            assert_eq!(
+                p.page_count() as usize,
+                1 + stats.pages + p.free_page_count() + p.meta_page_count(),
+                "pages leaked"
+            );
+        }
+        let s = reopen(&s, options());
+        assert_eq!(s.get(b"a").unwrap(), Some(big(3)));
+        assert_eq!(s.get(b"b").unwrap(), None);
+    }
+
+    fn k(i: u32) -> Vec<u8> {
+        format!("key/{i:05}").into_bytes()
+    }
+
+    #[test]
+    fn iterators_keep_their_snapshot_while_commits_continue() {
+        let s = new_store();
+        // Half the data in the tree (many leaves), half in the overlay (more
+        // than one overlay chunk), pinned there by an open reader.
+        let mut tx = s.write().unwrap();
+        for i in (0..2000).step_by(2) {
+            tx.put(&k(i), b"tree").unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(s.checkpoint().unwrap());
+        let pin = s.read().unwrap();
+        for i in (1..2000).step_by(2) {
+            put(&s, &k(i), b"overlay");
+        }
+        let reader = s.read().unwrap();
+        assert!(s.unfolded_txns() >= 1000);
+        let expected: Vec<_> = (0..2000).map(k).collect();
+
+        let mut it = reader.iter(Bound::Unbounded, Bound::Unbounded);
+        let mut seen = Vec::new();
+        for (n, item) in it.by_ref().enumerate() {
+            let (key, value) = item.unwrap();
+            seen.push(key);
+            assert_eq!(
+                value,
+                if n % 2 == 0 {
+                    b"tree".to_vec()
+                } else {
+                    b"overlay".to_vec()
+                }
+            );
+            if n == 700 {
+                break;
+            }
+        }
+        // Commit while the iterator is open: it holds no lock, so this
+        // cannot deadlock, and the iterator must not see any of it.
+        drop(pin);
+        let mut tx = s.write().unwrap();
+        for i in 0..2000 {
+            if i % 3 == 0 {
+                tx.delete(&k(i));
+            } else {
+                tx.put(&k(i), b"new").unwrap();
+            }
+        }
+        tx.put(b"key/zzz", b"new").unwrap();
+        tx.commit().unwrap();
+        assert!(
+            !s.checkpoint().unwrap(),
+            "the reader still pins its versions"
+        );
+        for item in it {
+            let (key, value) = item.unwrap();
+            assert_ne!(value, b"new".to_vec());
+            seen.push(key);
+        }
+        assert_eq!(seen, expected);
+        drop(reader);
+        assert!(s.checkpoint().unwrap());
+        let after = s.read().unwrap();
+        assert_eq!(
+            after.iter(Bound::Unbounded, Bound::Unbounded).count(),
+            2000 - 667 + 1
+        );
+    }
+
+    #[test]
+    fn iterators_page_through_a_large_overlay_in_one_leaf() {
+        // The tree is one leaf, so every key after the first few falls in
+        // its range: only the overlay's own limit splits the chunks.
+        let s = new_store();
+        put(&s, &k(0), b"tree");
+        put(&s, &k(5000), b"tree");
+        assert!(s.checkpoint().unwrap());
+        let pin = s.read().unwrap();
+        let mut expected = std::collections::BTreeMap::new();
+        expected.insert(k(0), b"tree".to_vec());
+        for i in 1..1200 {
+            put(&s, &k(i), &i.to_le_bytes());
+            expected.insert(k(i), i.to_le_bytes().to_vec());
+        }
+        // Deletes in the overlay hide tree entries; puts replace them.
+        let mut tx = s.write().unwrap();
+        tx.delete(&k(0));
+        tx.put(&k(5000), b"new").unwrap();
+        tx.commit().unwrap();
+        expected.remove(&k(0));
+        expected.insert(k(5000), b"new".to_vec());
+        let reader = s.read().unwrap();
+        assert!(s.unfolded_txns() > 3 * OVERLAY_CHUNK);
+
+        let got: Vec<_> = reader
+            .iter(Bound::Unbounded, Bound::Unbounded)
+            .collect::<Result<_>>()
+            .unwrap();
+        let want: Vec<_> = expected.clone().into_iter().collect();
+        assert_eq!(got.len(), want.len());
+        assert_eq!(got, want);
+        let got = reader
+            .range(Bound::Excluded(&k(300)), Bound::Included(&k(900)))
+            .unwrap();
+        assert_eq!(got.len(), 600);
+        assert_eq!(got[0].0, k(301));
+        drop((pin, reader));
+    }
+
+    #[test]
+    fn write_iterators_merge_their_own_changes_across_chunks() {
+        let s = new_store();
+        let mut tx = s.write().unwrap();
+        for i in 0..1500 {
+            tx.put(&k(i), b"old").unwrap();
+        }
+        tx.commit().unwrap();
+        let mut tx = s.write().unwrap();
+        let mut expected = std::collections::BTreeMap::new();
+        for i in 0..1500 {
+            expected.insert(k(i), b"old".to_vec());
+        }
+        for i in (0..1600).step_by(7) {
+            tx.put(&k(i), b"mine").unwrap();
+            expected.insert(k(i), b"mine".to_vec());
+        }
+        for i in (3..1500).step_by(5) {
+            tx.delete(&k(i));
+            expected.remove(&k(i));
+        }
+        let got: std::collections::BTreeMap<_, _> = tx
+            .iter(Bound::Unbounded, Bound::Unbounded)
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(got, expected);
+        let (lo, hi) = (k(400), k(900));
+        let got: Vec<_> = tx
+            .range(Bound::Excluded(&lo), Bound::Included(&hi))
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        let want: Vec<_> = expected
+            .range(lo.clone()..=hi.clone())
+            .skip(1)
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(got.first(), want.first());
+        assert_eq!(got, want);
+        // Bounds that BTreeMap::range would panic on.
+        assert!(
+            tx.range(Bound::Excluded(&lo), Bound::Excluded(&lo))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            tx.range(Bound::Included(&hi), Bound::Excluded(&lo))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -958,12 +1520,12 @@ mod tests {
 
     #[test]
     fn under_full_durability_readers_never_see_a_commit_before_it_is_durable() {
-        let log = Gated {
+        let log = Arc::new(Gated {
             inner: MemStorage::new(),
             closed: std::sync::Mutex::new(false),
             changed: std::sync::Condvar::new(),
-        };
-        let s = Store::open(MemStorage::new(), &log, options()).unwrap();
+        });
+        let s = Store::open(MemStorage::new(), log.clone(), options()).unwrap();
         log.set_closed(true);
         // If an assertion fails, open the gate so the committer can finish
         // and the test fails instead of hanging.
@@ -997,6 +1559,161 @@ mod tests {
         });
         assert_eq!(s.visible_txn(), 1);
         assert_eq!(s.get(b"k").unwrap(), Some(b"v".to_vec()));
+    }
+
+    type Disk = Arc<FaultyStorage>;
+
+    /// Opens a store on a simulated disk, so tests can see what a power cut
+    /// would keep.
+    fn on_disk(durability: Durability) -> (Disk, Disk, Store<Disk, Disk>) {
+        let db = Arc::new(FaultyStorage::new());
+        let log = Arc::new(db.on_same_disk());
+        let opts = Options {
+            durability,
+            ..options()
+        };
+        let s = Store::open(db.clone(), log.clone(), opts).unwrap();
+        (db, log, s)
+    }
+
+    /// What reopening after a power cut right now finds at `key`.
+    fn after_power_cut(db: &FaultyStorage, log: &FaultyStorage, key: &[u8]) -> Option<Vec<u8>> {
+        let db = FaultyStorage::from_vec(db.crash_image(CrashMode::LoseUnsynced));
+        let log = db.on_same_disk_with(log.crash_image(CrashMode::LoseUnsynced));
+        Store::open(db, log, options()).unwrap().get(key).unwrap()
+    }
+
+    #[test]
+    fn batched_commits_are_synced_in_the_background() {
+        let every = Duration::from_millis(300);
+        let (db, log, s) = on_disk(Durability::Batched(every));
+        let start = Instant::now();
+        put(&s, b"k", b"v");
+        assert!(s.durable_txn() < 1, "the commit waited for a sync");
+        assert_eq!(after_power_cut(&db, &log, b"k"), None);
+        // Nothing else happens: the timer alone must sync it.
+        while s.durable_txn() < 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "never synced");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() >= every, "synced before the interval");
+        assert_eq!(after_power_cut(&db, &log, b"k"), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_stream_of_batched_commits_does_not_postpone_syncs() {
+        let every = Duration::from_millis(100);
+        let (_db, _log, s) = on_disk(Durability::Batched(every));
+        let start = Instant::now();
+        let mut synced_during_stream = false;
+        while start.elapsed() < Duration::from_secs(1) {
+            put(&s, b"k", b"v");
+            // Each commit is synced at most one interval (plus a sync) after
+            // it was made, however many commits follow it.
+            if s.durable_txn() > 0 {
+                synced_during_stream = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(synced_during_stream, "commits kept postponing the sync");
+    }
+
+    #[test]
+    fn dropping_a_batched_store_syncs_its_last_commits() {
+        let (db, log, s) = on_disk(Durability::Batched(Duration::from_secs(3600)));
+        put(&s, b"k", b"v");
+        let start = Instant::now();
+        drop(s);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "waited for the timer"
+        );
+        assert_eq!(after_power_cut(&db, &log, b"k"), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_failed_background_sync_poisons_the_store() {
+        let (_db, log, s) = on_disk(Durability::Batched(Duration::ZERO));
+        log.fail_syncs(1);
+        put(&s, b"k", b"v");
+        let start = Instant::now();
+        while s.get(b"k").is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never poisoned");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(s.get(b"k"), Err(Error::Poisoned)));
+        assert!(matches!(s.write(), Err(Error::Poisoned)));
+    }
+
+    #[test]
+    fn readers_never_free_a_published_tree() {
+        let s = new_store();
+        put(&s, b"k", b"v");
+        s.checkpoint().unwrap();
+        // A reader holds the published tree while a checkpoint replaces it.
+        let held = s.view();
+        put(&s, b"k", b"w");
+        s.checkpoint().unwrap();
+        let open = s.tree().open_snapshots();
+        assert_eq!(held.get(b"k").unwrap(), Some(b"v".to_vec()));
+        // The reader lets go. It is not the last owner: the retired list is.
+        drop(held);
+        assert_eq!(s.tree().open_snapshots(), open, "the reader freed the tree");
+        // The next publish frees it, on the writer's side.
+        put(&s, b"k", b"x");
+        s.checkpoint().unwrap();
+        assert!(s.tree().open_snapshots() < open);
+        assert!(lock(&s.retired).is_empty());
+    }
+
+    #[test]
+    fn readers_do_not_wait_for_a_checkpoint() {
+        let db = Gated {
+            inner: MemStorage::new(),
+            closed: std::sync::Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+        };
+        let s = Store::open(&db, MemStorage::new(), options()).unwrap();
+        let mut tx = s.write().unwrap();
+        for i in 0..500 {
+            tx.put(&k(i), b"v").unwrap();
+        }
+        tx.commit().unwrap();
+        db.set_closed(true);
+        struct Reopen<'a>(&'a Gated);
+        impl Drop for Reopen<'_> {
+            fn drop(&mut self) {
+                self.0.set_closed(false);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _reopen = Reopen(&db);
+            // The checkpoint holds the commit and tree locks while it waits
+            // for its sync of the database file.
+            let checkpoint = scope.spawn(|| s.checkpoint().unwrap());
+            while s.tree.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            let (done, wait) = std::sync::mpsc::channel();
+            let s = &s;
+            scope.spawn(move || {
+                let r = s.read().unwrap();
+                assert_eq!(r.get(&k(7)).unwrap(), Some(b"v".to_vec()));
+                assert_eq!(r.iter(Bound::Unbounded, Bound::Unbounded).count(), 500);
+                assert_eq!(s.get(&k(499)).unwrap(), Some(b"v".to_vec()));
+                done.send(()).unwrap();
+            });
+            let finished = wait.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(finished.is_ok(), "reads waited for the checkpoint");
+            assert!(
+                !checkpoint.is_finished(),
+                "the checkpoint was still blocked"
+            );
+            db.set_closed(false);
+            assert!(checkpoint.join().unwrap());
+        });
+        assert_eq!(s.durable_txn(), 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use pathdb::storage::format::MIN_PAGE_SIZE;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-const COMMITS: usize = 4;
+const COMMITS: usize = 5;
 const OPS_PER_COMMIT: u64 = 120;
 
 /// Deterministic pseudo-random numbers (SplitMix64), so every run of the
@@ -25,6 +25,17 @@ fn mix(mut z: u64) -> u64 {
 
 /// Applies the changes of commit `c` to the tree and the model.
 fn changes(c: usize, t: &mut BeTree<&FaultyStorage>, model: &mut Model) -> pathdb::Result<()> {
+    if c == COMMITS {
+        // The last commit deletes most keys, so nodes merge.
+        let keys: Vec<_> = model.keys().cloned().collect();
+        for (i, key) in keys.into_iter().enumerate() {
+            if i % 6 != 0 {
+                t.delete(&key)?;
+                model.remove(&key);
+            }
+        }
+        return Ok(());
+    }
     for i in 0..OPS_PER_COMMIT {
         let r = mix((c as u64) << 32 | i);
         let key = format!("users/{}/field", r % 400).into_bytes();
@@ -32,7 +43,13 @@ fn changes(c: usize, t: &mut BeTree<&FaultyStorage>, model: &mut Model) -> pathd
             t.delete(&key)?;
             model.remove(&key);
         } else {
-            let value = vec![c as u8; (r >> 16) as usize % 60];
+            // One value in eight is large enough for overflow pages.
+            let len = if (r >> 8).is_multiple_of(8) {
+                300 + (r >> 16) as usize % 3000
+            } else {
+                (r >> 16) as usize % 60
+            };
+            let value = vec![c as u8; len];
             t.put(&key, &value)?;
             model.insert(key, value);
         }
@@ -79,7 +96,7 @@ fn check_recovery(image: Vec<u8>, models: &[Model], acked: usize, what: &str) {
     let p = t.pager();
     assert_eq!(
         p.page_count() as usize,
-        1 + stats.pages + p.free_page_count() + p.freelist_page_count(),
+        1 + stats.pages + p.free_page_count() + p.meta_page_count(),
         "{what}: pages leaked"
     );
 
@@ -102,7 +119,11 @@ fn recovers_from_a_crash_at_every_point() {
             t.check().unwrap().depth >= 2,
             "the workload must build a real tree"
         );
-        assert!(models[COMMITS].len() > 100);
+        assert!(models[COMMITS - 1].len() > 100);
+        assert!(
+            models[COMMITS].len() * 4 < models[COMMITS - 1].len(),
+            "the last commit shrinks the tree"
+        );
         storage.ops() - before
     };
 

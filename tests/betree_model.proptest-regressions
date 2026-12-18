@@ -6,3 +6,10 @@
 # everyone who runs the test benefits from these saved cases.
 cc 8eed2e15186d6f901052669fbf569a0843217de071921643ed66f1d547d67698 # shrinks to ops = [Put(100, 18), Delete(0), Bulk(472, 171), Put(484, 0), Put(484, 1), Put(0, 0), Put(0, 0), Put(0, 0), Put(0, 0), Put(0, 2), Put(590, 87), Put(107, 158), Put(539, 181), Put(351, 19), Bulk(582, 181)]
 cc 85aa49cf7c8dc34dded40e6db47fbcc763a5430d10b570f9ff7cf6800c55f1c2 # shrinks to ops = [Put(0, 0), Commit, Put(0, 0)], cache = 3
+cc 30285be70af130f1fcd5fac875e39a54e204f82eb2f5d4c282efd0a468016490 # shrinks to ops = [Put(235, 0), Put(355, 3037), Bulk(113, 259), Commit, Range(0, 0)], cache = 0
+cc 83dd7b723352f75894f89b3bfcff723ceca52b13544378a45d2c6fcb87ca00a9 # shrinks to ops = [Put(0, 163), Put(100, 182), Put(101, 161), Put(103, 137), Put(104, 49), Put(102, 97), Put(105, 103), Put(259, 242), Delete(228), Delete(259)], cache = 16
+cc 6ce8258b25d2b8153246673166f249ebbfbc3933a51943fe0d5c6bfa93b5a6bf # shrinks to ops = [Bulk(262, 43), Put(326, 46), BulkDelete(7, 298, 1), Commit, Reopen], cache = 0
+cc aacc1e52869200d78edf425ff0a3591177a20d50e80384b6d579c81dcb27e7f6 # shrinks to ops = [Bulk(347, 295), Range(0, 0), BulkDelete(476, 126, 1), Bulk(61, 43)], cache = 0
+cc be53093ca63a3185c1ef172152b5360c9e5125aa5f9c5ef15740a822a6b5b508 # shrinks to ops = [Put(54, 59), Put(41, 123), Put(101, 3), Put(102, 151), Put(100, 56), Put(103, 39), Put(139, 41), Bulk(444, 46), Bulk(403, 274), Put(556, 656), Put(420, 54), Bulk(18, 183), Put(146, 156), Put(169, 192), Commit, BulkDelete(177, 341, 3), BulkDelete(302, 381, 1), Commit, Bulk(572, 125)], cache = 16
+cc 447c97b7f2f32d2b7eef5c0abbdd1d51710301021ac334054e606f55547aa86e # shrinks to ops = [Bulk(93, 31), BulkDelete(0, 120, 1)], cache = 0
+cc fb1ae07aff688ba5abd14a237c2c99fc9bc8b6e67a112aba6a4dab8a9a8bdc88 # shrinks to ops = [Bulk(42, 31), Commit, Put(0, 244)], cache = 0

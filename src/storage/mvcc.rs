@@ -74,25 +74,47 @@ impl Versions {
             .map(|(_, v)| v.clone())
     }
 
-    /// Every key within the bounds that the overlay decides at `snapshot`,
-    /// in key order, with its value (`None` for a delete).
+    /// The newest version visible at `snapshot` of up to `limit` keys within
+    /// the bounds, in key order (`None` for a delete). The flag is true if
+    /// the limit cut the result short, so more keys may follow the last.
     pub fn range(
         &self,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         snapshot: u64,
-    ) -> Vec<(Key, Option<Val>)> {
-        if matches!((start, end), (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) if s > e)
-        {
-            return Vec::new(); // BTreeMap::range panics on inverted bounds
+        limit: usize,
+    ) -> (Vec<(Key, Option<Val>)>, bool) {
+        if crate::storage::is_empty_range(start, end) {
+            return (Vec::new(), false);
         }
-        self.by_key
+        let out: Vec<_> = self
+            .by_key
             .range::<[u8], _>((start, end))
             .filter_map(|(k, versions)| {
                 let (_, v) = versions.iter().rev().find(|(t, _)| *t <= snapshot)?;
                 Some((k.clone(), v.clone()))
             })
-            .collect()
+            .take(limit)
+            .collect();
+        let truncated = out.len() == limit;
+        (out, truncated)
+    }
+
+    /// Every version from transactions `≤ through`, in commit order, for
+    /// applying to the tree. Leaves them in place: [`Versions::drain_through`]
+    /// removes them once the tree that holds them is published.
+    pub fn collect_through(&self, through: u64) -> Vec<Change> {
+        let mut out = Vec::new();
+        for (txn, keys) in self.by_txn.iter().take_while(|(t, _)| *t <= through) {
+            for key in keys {
+                let (_, value) = self.by_key[key]
+                    .iter()
+                    .find(|(t, _)| t == txn)
+                    .expect("indexed");
+                out.push((key.clone(), value.clone()));
+            }
+        }
+        out
     }
 
     /// Removes every version from transactions `≤ through`, and returns them
@@ -189,16 +211,41 @@ mod tests {
         assert_eq!(v.newest_txn(b"a"), Some(9));
         assert_eq!(v.newest_txn(b"b"), Some(7));
 
-        let at = |s| v.range(Bound::Unbounded, Bound::Unbounded, s);
+        let at = |s| v.range(Bound::Unbounded, Bound::Unbounded, s, usize::MAX).0;
         assert_eq!(at(4), vec![]);
         assert_eq!(
             at(7),
             vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(b"7".to_vec()))]
         );
-        assert!(
-            v.range(Bound::Included(b"b"), Bound::Excluded(b"a"), 100)
-                .is_empty()
+        // The limit counts visible keys only, and reports truncation.
+        let (first, more) = v.range(Bound::Unbounded, Bound::Unbounded, 7, 1);
+        assert_eq!((first, more), (vec![(b"a".to_vec(), None)], true));
+        let (rest, more) = v.range(Bound::Excluded(b"a"), Bound::Unbounded, 7, 1);
+        assert_eq!(rest, vec![(b"b".to_vec(), Some(b"7".to_vec()))]);
+        assert!(more, "may be a false positive, never a false negative");
+        assert_eq!(
+            v.range(Bound::Excluded(b"b"), Bound::Unbounded, 7, 1),
+            (vec![], false)
         );
+        // Bounds that BTreeMap::range would panic on.
+        for (a, b) in [
+            (Bound::Included(&b"b"[..]), Bound::Excluded(&b"a"[..])),
+            (Bound::Excluded(&b"a"[..]), Bound::Excluded(&b"a"[..])),
+        ] {
+            assert_eq!(v.range(a, b, 100, usize::MAX), (vec![], false));
+        }
+    }
+
+    #[test]
+    fn collecting_matches_draining() {
+        let mut v = Versions::default();
+        v.insert(1, &[put("a", "1"), put("b", "1")]);
+        v.insert(2, &[put("a", "2")]);
+        v.insert(3, &[del("b")]);
+        let collected = v.collect_through(2);
+        assert_eq!(v.txn_count(), 3, "collecting removes nothing");
+        assert_eq!(collected, v.drain_through(2));
+        assert_eq!(v.collect_through(9), vec![del("b")]);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use pathdb::storage::faulty::{CrashMode, FaultyStorage};
 use pathdb::storage::format::MIN_PAGE_SIZE;
@@ -57,14 +58,14 @@ struct Run {
     durable: u64,
 }
 
-fn workload(db: &FaultyStorage, log: &FaultyStorage, durability: Durability) -> Run {
+fn workload(db: &FaultyStorage, log: &Arc<FaultyStorage>, durability: Durability) -> Run {
     let mut run = Run {
         models: vec![Model::new()],
         acked: 0,
         attempted: 0,
         durable: 0,
     };
-    let Ok(store) = Store::open(db, log, options(durability)) else {
+    let Ok(store) = Store::open(db, log.clone(), options(durability)) else {
         return run; // crashed while creating the database
     };
     for n in 1..=TXNS {
@@ -101,9 +102,9 @@ fn check_recovery(
     what: &str,
 ) {
     let db = FaultyStorage::from_vec(db_image);
-    let log = db.on_same_disk_with(log_image);
+    let log = Arc::new(db.on_same_disk_with(log_image));
     let opts = options(durability);
-    let store = match Store::open(&db, &log, opts.clone()) {
+    let store = match Store::open(&db, log.clone(), opts.clone()) {
         Ok(store) => store,
         // A crash while creating the database may leave no database at all.
         Err(_) if run.acked == 0 && run.durable == 0 => return,
@@ -139,7 +140,7 @@ fn check_recovery(
         let p = tree.pager();
         assert_eq!(
             p.page_count() as usize,
-            1 + stats.pages + p.free_page_count() + p.freelist_page_count(),
+            1 + stats.pages + p.free_page_count() + p.meta_page_count(),
             "{what}: pages leaked"
         );
     }
@@ -151,7 +152,7 @@ fn check_recovery(
     assert_eq!(txn, k + 1, "{what}: numbering continues");
     store.sync().unwrap();
     drop(store);
-    let store = Store::open(&db, &log, opts).unwrap();
+    let store = Store::open(&db, log, opts).unwrap();
     assert_eq!(store.last_txn(), k + 1, "{what}");
     assert_eq!(
         store.get(b"after/recovery").unwrap(),
@@ -163,7 +164,7 @@ fn check_recovery(
 fn sweep(durability: Durability) {
     let total_ops = {
         let db = FaultyStorage::new();
-        let log = db.on_same_disk();
+        let log = Arc::new(db.on_same_disk());
         let run = workload(&db, &log, durability);
         assert_eq!(run.acked, TXNS);
         db.ops()
@@ -171,7 +172,7 @@ fn sweep(durability: Durability) {
     for sector in [512, 64] {
         for k in 0..=total_ops {
             let db = FaultyStorage::new().with_sector_size(sector);
-            let log = db.on_same_disk();
+            let log = Arc::new(db.on_same_disk());
             db.crash_after(k);
             let run = workload(&db, &log, durability);
             let modes = [

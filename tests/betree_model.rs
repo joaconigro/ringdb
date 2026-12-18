@@ -15,6 +15,12 @@ enum Op {
     Delete(u16),
     /// Puts many consecutive keys at once, to force deep trees quickly.
     Bulk(u16, u16),
+    /// Deletes every `step`-th key of a stretch, to shrink the tree and make
+    /// nodes merge.
+    BulkDelete(u16, u16, u16),
+    /// Puts (`Some(len)`) and deletes (`None`) in one `write_batch`, in
+    /// random order and often repeating a key, so the latest must win.
+    Batch(Vec<(u16, Option<usize>)>),
     Range(u16, u16),
     Commit,
     Rollback,
@@ -33,9 +39,25 @@ fn value(k: u16, len: usize) -> Vec<u8> {
 fn op() -> impl Strategy<Value = Op> {
     let k = 0..600u16;
     prop_oneof![
-        30 => (k.clone(), 0..200usize).prop_map(|(k, l)| Op::Put(k, l)),
+        27 => (k.clone(), 0..200usize).prop_map(|(k, l)| Op::Put(k, l)),
+        // Over the inline limit (about 250 bytes with 1 KiB pages), so the
+        // value goes to overflow pages.
+        3 => (k.clone(), 200..5000usize).prop_map(|(k, l)| Op::Put(k, l)),
         15 => k.clone().prop_map(Op::Delete),
         3 => (k.clone(), 1..300u16).prop_map(|(k, n)| Op::Bulk(k, n)),
+        2 => (k.clone(), 1..400u16, 1..4u16).prop_map(|(k, n, step)| Op::BulkDelete(k, n, step)),
+        4 => prop::collection::vec(
+            (
+                k.clone(),
+                prop_oneof![
+                    8 => (0..200usize).prop_map(Some),
+                    1 => (200..3000usize).prop_map(Some),
+                    3 => Just(None),
+                ],
+            ),
+            0..400,
+        )
+        .prop_map(Op::Batch),
         5 => (k.clone(), k).prop_map(|(a, b)| Op::Range(a, b)),
         4 => Just(Op::Commit),
         2 => Just(Op::Rollback),
@@ -45,13 +67,16 @@ fn op() -> impl Strategy<Value = Op> {
 
 fn assert_agrees(t: &BeTree<MemStorage>, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     let stats = t.check().expect("tree invariants");
+    // Every flush that shrinks a node merges it, and splits never leave an
+    // underfull half, so none should remain.
+    assert_eq!(stats.underfull_nodes, 0, "underfull nodes: {stats:?}");
     let all = t.range(Bound::Unbounded, Bound::Unbounded).unwrap();
     let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     assert_eq!(all, expected, "full scan disagrees with the model");
     let p = t.pager();
     assert_eq!(
         p.page_count() as usize,
-        1 + stats.pages + p.free_page_count() + p.freelist_page_count(),
+        1 + stats.pages + p.free_page_count() + p.meta_page_count(),
         "pages leaked: {stats:?}"
     );
 }
@@ -85,6 +110,25 @@ proptest! {
                     for k in start..start.saturating_add(n) {
                         t.put(&key(k), &value(k, 16)).unwrap();
                         model.insert(key(k), value(k, 16));
+                    }
+                }
+                Op::BulkDelete(start, n, step) => {
+                    for k in (start..start.saturating_add(n)).step_by(step as usize) {
+                        t.delete(&key(k)).unwrap();
+                        model.remove(&key(k));
+                    }
+                }
+                Op::Batch(changes) => {
+                    let batch = changes
+                        .iter()
+                        .map(|&(k, len)| (key(k), len.map(|len| value(k, len))))
+                        .collect();
+                    t.write_batch(batch).unwrap();
+                    for (k, len) in changes {
+                        match len {
+                            Some(len) => model.insert(key(k), value(k, len)),
+                            None => model.remove(&key(k)),
+                        };
                     }
                 }
                 Op::Range(a, b) => {

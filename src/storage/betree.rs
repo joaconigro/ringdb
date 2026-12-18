@@ -17,6 +17,14 @@
 //! split when they outgrow a page, and an internal node also splits when its
 //! pivots take more than half a page, so its buffer always has room.
 //!
+//! When a flush leaves a child **underfull** (a leaf under 1/4 page, or an
+//! internal node whose pivots take under 1/8 page), it is merged with an
+//! adjacent sibling and the result re-split if it is too big. A split never
+//! leaves an underfull half (leaves split into halves of about 1/2 page,
+//! internal nodes into halves of about 1/4 page of pivots), so merges and
+//! splits do not chase each other. Deletes that still wait in buffers keep
+//! their leaves full until they are flushed down.
+//!
 //! **Invariant:** the newest message for a key is the highest one in the
 //! tree. A new message replaces any message for its key in the root, and a
 //! flushed message replaces any message for its key in the child.
@@ -27,67 +35,178 @@
 //! (or leaf entry) it meets for the key. A range read merges each node's
 //! buffered messages over the results from its children.
 //!
-//! # Copy-on-write
+//! A range is streamed ([`BeTree::iter`]) in **chunks** of one leaf's key
+//! range each ([`BeTree::range_chunk`]): the chunk ends at the leaf's upper
+//! pivot, and the next chunk seeks from there. A chunk only visits one
+//! root-to-leaf path, and holds nothing between chunks, so a caller can
+//! release its locks in between.
 //!
-//! A node changed in a transaction is kept in memory (`dirty`) under a page id
-//! from [`Pager::allocate`], and the page it replaces is released with
-//! [`Pager::free`]. The pager keeps that page untouched until the next commit,
-//! so a crash before then leaves the last commit intact. A node changed twice
-//! in one transaction is not copied twice. [`BeTree::commit`] writes the dirty
-//! nodes, then the header.
+//! # Copy-on-write, in memory and on disk
+//!
+//! The tree is **persistent**: a change never alters a node that a reader
+//! might see. A child link is either a committed page (`Page`) or a node
+//! changed since the last commit, held in memory (`Mem`, an `Arc`). Changing
+//! the tree copies the nodes on the changed paths (taking a `Mem` node
+//! without copying when nothing else holds it), and leaves the old root
+//! intact. [`BeTree::snapshot`] hands out such a root: a [`TreeSnapshot`]
+//! reads it without any lock on the tree, while the tree keeps changing.
+//!
+//! Page ids are assigned only at commit: [`BeTree::commit`] writes the `Mem`
+//! nodes bottom-up to newly allocated pages, then the header. A page the new
+//! tree no longer uses is freed into the pager's **limbo**, tagged with the
+//! current snapshot epoch. It becomes reusable only when no snapshot older
+//! than that epoch is alive, and, as before, not before the next commit (the
+//! last commit may still use it). So neither a crash nor a reader ever sees
+//! a page change under it.
 //!
 //! # Page cache
 //!
 //! Committed nodes are cached decoded (see [`ClockCache`]), so a hot path
-//! through the tree costs no I/O and no decoding. Copy-on-write makes the
-//! cache simple to keep correct: a committed page never changes while it is
-//! live. Its id only gets new contents after the page is freed and reused,
-//! and then:
+//! through the tree costs no I/O and no decoding. A committed page never
+//! changes while anyone can read it, so cached nodes never need
+//! invalidating. A page is evicted when it leaves limbo (its id may then be
+//! reused), and a commit caches the nodes it wrote. [`BeTree::check`]
+//! verifies this: every cached page must be reachable or in limbo, and match
+//! the disk.
 //!
-//! - until the next commit, the new node is in the dirty set, which reads
-//!   check before the cache;
-//! - the commit writes the node and puts it in the cache under its id,
-//!   replacing whatever was there.
+//! # Large values
 //!
-//! On top of that, every free goes through `take`, which evicts the page, so
-//! the cache holds only live, committed nodes and no memory goes to dead ones.
-//! [`BeTree::check`] verifies this: every cached page must be reachable and
-//! match the disk.
+//! A value whose entry (key plus value) would take more than 1/4 of a page
+//! is stored outside the tree, and its leaf entry or buffered message holds
+//! only a 36-byte reference. Messages that carry large values therefore stay
+//! small as they are flushed down the tree. The value is split in two parts:
+//!
+//! - as many whole **overflow pages** as it fills, chained: each holds the
+//!   next page's id, then data;
+//! - the rest, its **tail**, in 512-byte units of shared unit pages (see
+//!   [`crate::storage::format`]), in one run of units or two. A value under a
+//!   page is only a tail, so a 1.1 KB value takes 3 units, not a 4 KB page,
+//!   and leftover units in partly used pages are filled first. Units have no
+//!   page checksum, so the reference keeps a checksum of the tail.
+//!
+//! A value's pages and units belong to exactly one entry or message, and are freed
+//! when that one is superseded: replaced or deleted by a newer message when
+//! the two meet in a buffer or a leaf. Until then a hidden, older message
+//! keeps its chain allocated. A large value written since the last commit is
+//! held in memory, like changed nodes, and written to overflow pages by the
+//! commit.
+//!
+//! Freeing a chain reads it, to find its pages, so overwriting or deleting
+//! a large value costs a read of its overflow pages (not of its tail).
 //!
 //! # Limits (for now)
 //!
-//! - Keys are at most 1/8 of a page, and a key plus its value at most 1/4 of a
-//!   page (about 1 KiB with 4 KiB pages). Larger values need overflow pages.
-//! - Deletes remove empty nodes but never merge underfull ones, so a tree that
-//!   shrinks a lot keeps sparse leaves.
-//! - Range reads collect their results instead of streaming them.
+//! - Keys are at most 1/8 of a page, and values at most [`MAX_VALUE_LEN`].
+//!   Overflow pages hold one value each, so a value just over the inline
+//!   limit takes a whole page.
 
-use std::collections::{HashMap, HashSet};
-use std::ops::{Bound, Deref};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
 use crate::storage::cache::{CacheStats, ClockCache};
-use crate::storage::format::{PageId, Pager};
+use crate::storage::format::{PageId, PageIo, Pager, UNIT_SIZE, UnitRun};
 use crate::storage::vfs::Storage;
 
 type Key = Vec<u8>;
 type Val = Vec<u8>;
 
+/// The largest value accepted (256 MiB).
+pub const MAX_VALUE_LEN: usize = 256 << 20;
+
+/// A value as a node holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stored {
+    Inline(Val),
+    /// A value stored outside the node.
+    Overflow(OutRef),
+    /// A large value written since the last commit, which will write it to
+    /// overflow pages.
+    Big(Arc<Val>),
+}
+
+/// Where a value stored outside its node is: `len / C` overflow pages chained
+/// from `first` (`C` being an overflow page's capacity), then the other
+/// `len % C` bytes, if any, in units of unit pages. A value under a page is
+/// only a tail, so it takes the units it needs, not a whole page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutRef {
+    len: u32,
+    /// First overflow page, or 0 for none.
+    first: PageId,
+    tail: Option<Tail>,
+}
+
+/// A value's last bytes, in one run of units or two: the first run holds as
+/// many bytes as it can, the second the rest. Units have no page checksum,
+/// so the reference keeps one, over the runs and the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tail {
+    first: UnitRun,
+    second: Option<UnitRun>,
+    crc: u32,
+}
+
+impl Tail {
+    fn runs(&self) -> impl Iterator<Item = UnitRun> {
+        std::iter::once(self.first).chain(self.second)
+    }
+}
+
+fn tail_crc(runs: impl Iterator<Item = UnitRun>, bytes: &[u8]) -> u32 {
+    let mut h = crc32fast::Hasher::new();
+    for run in runs {
+        h.update(&run.page.to_le_bytes());
+        h.update(&[run.unit as u8, run.units as u8]);
+    }
+    h.update(bytes);
+    h.finalize()
+}
+
+/// A run's units, as a mask.
+fn run_mask(run: UnitRun) -> u128 {
+    let ones = if run.units >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << run.units) - 1
+    };
+    ones << run.unit
+}
+
+impl Stored {
+    /// Bytes after the 2-byte length field in the node encoding.
+    fn encoded_len(&self) -> usize {
+        match self {
+            Stored::Inline(v) => v.len(),
+            Stored::Overflow(_) | Stored::Big(_) => OVERFLOW_REF,
+        }
+    }
+}
+
+/// A link to a child node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Child {
+    /// A committed node, in this page.
+    Page(PageId),
+    /// A node changed since the last commit.
+    Mem(Arc<Node>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Msg {
-    Put(Val),
+    Put(Stored),
     Delete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
     Leaf {
-        entries: Vec<(Key, Val)>,
+        entries: Vec<(Key, Stored)>,
     },
     Internal {
         pivots: Vec<Key>,
-        children: Vec<PageId>,
+        children: Vec<Child>,
         buffer: Vec<(Key, Msg)>,
     },
 }
@@ -97,22 +216,69 @@ enum Node {
 //   internal: [2][children: u16][messages: u16], then children × [id: u64],
 //             (children - 1) × [klen: u16][key],
 //             messages × [tag: u8][klen: u16][key] and, for a put, [vlen: u16][value]
+// A vlen of OVERFLOW_MARK means the value is stored outside the node, and is
+// followed by [len: u32][first overflow page: u64], two tail runs of
+// [page: u64][first unit: u8][units: u8], and [tail crc: u32] instead of the
+// value (see `OutRef`; 0 pages mean none). Inline values are at most a quarter page (16 KiB), so the mark
+// is never a real length.
+//
+// Overflow page: [next page: u64, 0 on the last page][data].
 const LEAF: u8 = 1;
 const INTERNAL: u8 = 2;
 const TAG_PUT: u8 = 0;
 const TAG_DELETE: u8 = 1;
 const NODE_HEADER: usize = 5;
+const OVERFLOW_MARK: u16 = u16::MAX;
+const OVERFLOW_REF: usize = 36;
+const OVERFLOW_HEADER: usize = 8;
 
-fn leaf_entry_size(k: &[u8], v: &[u8]) -> usize {
-    4 + k.len() + v.len()
+fn leaf_entry_size(k: &[u8], v: &Stored) -> usize {
+    4 + k.len() + v.encoded_len()
 }
 
 fn msg_size(k: &[u8], m: &Msg) -> usize {
     3 + k.len()
         + match m {
-            Msg::Put(v) => 2 + v.len(),
+            Msg::Put(v) => 2 + v.encoded_len(),
             Msg::Delete => 0,
         }
+}
+
+fn encode_value(out: &mut Vec<u8>, v: &Stored) {
+    match v {
+        Stored::Inline(v) => out.extend(v),
+        Stored::Overflow(r) => {
+            out.extend(r.len.to_le_bytes());
+            out.extend(r.first.to_le_bytes());
+            let none = UnitRun {
+                page: 0,
+                unit: 0,
+                units: 0,
+            };
+            let runs = [
+                r.tail.map_or(none, |t| t.first),
+                r.tail.and_then(|t| t.second).unwrap_or(none),
+            ];
+            for run in runs {
+                out.extend(run.page.to_le_bytes());
+                // At most 128 units per page.
+                out.extend([run.unit as u8, run.units as u8]);
+            }
+            out.extend(r.tail.map_or(0, |t| t.crc).to_le_bytes());
+        }
+        Stored::Big(_) => unreachable!("a commit writes large values before their node"),
+    }
+}
+
+fn value_len_field(v: &Stored) -> [u8; 2] {
+    match v {
+        Stored::Inline(v) => u16::try_from(v.len())
+            .ok()
+            .filter(|&n| n != OVERFLOW_MARK)
+            .expect("inline values are at most a quarter page")
+            .to_le_bytes(),
+        Stored::Overflow(_) | Stored::Big(_) => OVERFLOW_MARK.to_le_bytes(),
+    }
 }
 
 impl Node {
@@ -157,9 +323,9 @@ impl Node {
                 out.extend([0, 0]);
                 for (k, v) in entries {
                     out.extend(u16_of(k.len()));
-                    out.extend(u16_of(v.len()));
+                    out.extend(value_len_field(v));
                     out.extend(k);
-                    out.extend(v);
+                    encode_value(&mut out, v);
                 }
             }
             Node::Internal {
@@ -171,7 +337,10 @@ impl Node {
                 out.extend(u16_of(children.len()));
                 out.extend(u16_of(buffer.len()));
                 for c in children {
-                    out.extend(c.to_le_bytes());
+                    let Child::Page(id) = c else {
+                        unreachable!("a commit writes children before their parent");
+                    };
+                    out.extend(id.to_le_bytes());
                 }
                 for p in pivots {
                     out.extend(u16_of(p.len()));
@@ -183,8 +352,8 @@ impl Node {
                             out.push(TAG_PUT);
                             out.extend(u16_of(k.len()));
                             out.extend(k);
-                            out.extend(u16_of(v.len()));
-                            out.extend(v);
+                            out.extend(value_len_field(v));
+                            encode_value(&mut out, v);
                         }
                         Msg::Delete => {
                             out.push(TAG_DELETE);
@@ -209,8 +378,9 @@ impl Node {
             LEAF => {
                 let mut entries = Vec::with_capacity(a);
                 for _ in 0..a {
-                    let (kl, vl) = (r.u16()? as usize, r.u16()? as usize);
-                    entries.push((r.bytes(kl)?.to_vec(), r.bytes(vl)?.to_vec()));
+                    let (kl, vl) = (r.u16()? as usize, r.u16()?);
+                    let k = r.bytes(kl)?.to_vec();
+                    entries.push((k, r.value(vl)?));
                 }
                 if !strictly_sorted(entries.iter().map(|(k, _)| k)) {
                     return Err(bad("leaf keys are not sorted"));
@@ -221,7 +391,12 @@ impl Node {
                 if a == 0 {
                     return Err(bad("internal node has no children"));
                 }
-                let children = (0..a).map(|_| r.u64()).collect::<Result<Vec<_>>>()?;
+                let children = (0..a)
+                    .map(|_| match r.u64()? {
+                        0 => Err(bad("child page 0")),
+                        id => Ok(Child::Page(id)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let mut pivots = Vec::with_capacity(a - 1);
                 for _ in 1..a {
                     let kl = r.u16()? as usize;
@@ -234,8 +409,8 @@ impl Node {
                     let k = r.bytes(kl)?.to_vec();
                     let m = match tag {
                         TAG_PUT => {
-                            let vl = r.u16()? as usize;
-                            Msg::Put(r.bytes(vl)?.to_vec())
+                            let vl = r.u16()?;
+                            Msg::Put(r.value(vl)?)
                         }
                         TAG_DELETE => Msg::Delete,
                         _ => return Err(bad("unknown message tag")),
@@ -289,17 +464,49 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
     }
+    /// A value whose length field was `vl`.
+    fn value(&mut self, vl: u16) -> Result<Stored> {
+        if vl != OVERFLOW_MARK {
+            return Ok(Stored::Inline(self.bytes(vl as usize)?.to_vec()));
+        }
+        let len = u32::from_le_bytes(self.bytes(4)?.try_into().unwrap());
+        let first = self.u64()?;
+        let mut run = || -> Result<Option<UnitRun>> {
+            let page = self.u64()?;
+            let unit = self.u8()? as u32;
+            let units = self.u8()? as u32;
+            Ok((page != 0).then_some(UnitRun { page, unit, units }))
+        };
+        let (a, b) = (run()?, run()?);
+        let crc = u32::from_le_bytes(self.bytes(4)?.try_into().unwrap());
+        if len == 0 || (first == 0 && a.is_none()) || (a.is_none() && b.is_some()) {
+            return Err(Error::Corrupt("invalid overflow reference".into()));
+        }
+        let tail = a.map(|first| Tail {
+            first,
+            second: b,
+            crc,
+        });
+        Ok(Stored::Overflow(OutRef { len, first, tail }))
+    }
 }
 
-/// Applies sorted messages to sorted leaf entries. Messages win over entries.
-fn merge_into_entries(entries: Vec<(Key, Val)>, msgs: Vec<(Key, Msg)>) -> Vec<(Key, Val)> {
+/// Applies sorted messages to sorted leaf entries. Messages win over
+/// entries. Overflow values of the entries they replace go to `dead`.
+fn merge_into_entries(
+    entries: Vec<(Key, Stored)>,
+    msgs: Vec<(Key, Msg)>,
+    dead: &mut Vec<Stored>,
+) -> Vec<(Key, Stored)> {
     let mut out = Vec::with_capacity(entries.len() + msgs.len());
     let mut entries = entries.into_iter().peekable();
     for (k, m) in msgs {
         while let Some(e) = entries.next_if(|(ek, _)| *ek < k) {
             out.push(e);
         }
-        entries.next_if(|(ek, _)| *ek == k);
+        if let Some((_, old)) = entries.next_if(|(ek, _)| *ek == k) {
+            bury(old, dead);
+        }
         if let Msg::Put(v) = m {
             out.push((k, v));
         }
@@ -309,18 +516,32 @@ fn merge_into_entries(entries: Vec<(Key, Val)>, msgs: Vec<(Key, Msg)>) -> Vec<(K
 }
 
 /// Merges newer messages into a sorted buffer. Newer messages win.
-fn merge_into_buffer(buffer: Vec<(Key, Msg)>, newer: Vec<(Key, Msg)>) -> Vec<(Key, Msg)> {
+/// Overflow values of the messages they replace go to `dead`.
+fn merge_into_buffer(
+    buffer: Vec<(Key, Msg)>,
+    newer: Vec<(Key, Msg)>,
+    dead: &mut Vec<Stored>,
+) -> Vec<(Key, Msg)> {
     let mut out = Vec::with_capacity(buffer.len() + newer.len());
     let mut old = buffer.into_iter().peekable();
     for (k, m) in newer {
         while let Some(e) = old.next_if(|(ok, _)| *ok < k) {
             out.push(e);
         }
-        old.next_if(|(ok, _)| *ok == k);
+        if let Some((_, Msg::Put(v))) = old.next_if(|(ok, _)| *ok == k) {
+            bury(v, dead);
+        }
         out.push((k, m));
     }
     out.extend(old);
     out
+}
+
+fn bury(v: Stored, dead: &mut Vec<Stored>) {
+    // A `Big` value has no pages yet; dropping it is enough.
+    if matches!(v, Stored::Overflow(_)) {
+        dead.push(v);
+    }
 }
 
 /// The range of `buffer` indexes holding messages for child `i`.
@@ -362,23 +583,54 @@ fn before_end(k: &[u8], end: Bound<&[u8]>) -> bool {
 /// key bound; it is ignored for the first piece, which keeps the old bound.
 struct Piece {
     sep: Key,
-    id: PageId,
+    child: Child,
 }
 
-/// A node borrowed from the dirty set or shared with the cache.
-enum NodeRef<'a> {
-    Dirty(&'a Node),
-    Clean(Arc<Node>),
+/// Part of a range: see [`BeTree::range_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Chunk {
+    /// Entries in key order.
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where the rest of the range starts (inclusive), if it may hold more.
+    pub rest: Option<Vec<u8>>,
 }
 
-impl Deref for NodeRef<'_> {
-    type Target = Node;
-    fn deref(&self) -> &Node {
-        match self {
-            NodeRef::Dirty(node) => node,
-            NodeRef::Clean(node) => node,
+/// A streaming range read over a tree or a snapshot: see [`BeTree::iter`].
+pub struct Iter<'a, S: Storage> {
+    shared: &'a Shared<S>,
+    root: &'a Option<Child>,
+    buf: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    /// Where the next chunk starts; `None` once the range is exhausted.
+    next: Option<Bound<Vec<u8>>>,
+    end: Bound<Vec<u8>>,
+}
+
+impl<S: Storage> Iterator for Iter<'_, S> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(entry) = self.buf.next() {
+                return Some(Ok(entry));
+            }
+            let start = self.next.take()?;
+            match self
+                .shared
+                .range_chunk(self.root, as_slice(&start), as_slice(&self.end))
+            {
+                Ok(chunk) => {
+                    self.buf = chunk.entries.into_iter();
+                    self.next = chunk.rest.map(Bound::Included);
+                }
+                Err(e) => return Some(Err(e)),
+            }
         }
     }
+}
+
+/// Borrows an owned bound as a slice bound.
+pub(crate) fn as_slice(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    b.as_ref().map(|v| v.as_slice())
 }
 
 /// Pages the cache holds unless [`BeTree::set_cache_capacity`] says otherwise.
@@ -387,14 +639,372 @@ pub const DEFAULT_CACHE_PAGES: usize = 1024;
 /// What [`BeTree::check`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreeStats {
-    /// Pages reachable from the root.
+    /// Pages reachable from the root, overflow and unit pages included.
     pub pages: usize,
+    /// Pages holding value tails in units.
+    pub unit_pages: usize,
+    /// Overflow pages, and the values stored in them (hidden, superseded
+    /// messages included).
+    pub overflow_pages: usize,
+    pub overflow_values: usize,
     /// Levels from the root to the leaves (0 for an empty tree).
     pub depth: usize,
     /// Entries stored in leaves.
     pub leaf_entries: usize,
     /// Messages waiting in internal buffers.
     pub buffered_messages: usize,
+    /// Nodes other than the root below the merge threshold. Merges keep
+    /// this low, but it is not always zero: a node is only merged when a
+    /// flush reaches it.
+    pub underfull_nodes: usize,
+    /// Nodes changed since the last commit, held in memory, not in pages.
+    pub memory_nodes: usize,
+}
+
+/// What [`BeTree::check`] has reached so far.
+#[derive(Default)]
+struct Reached {
+    /// Node and overflow pages.
+    pages: HashSet<PageId>,
+    /// Units referenced by values, by page.
+    units: BTreeMap<PageId, u128>,
+}
+
+/// What readers share with the tree: page I/O, the page cache, and the
+/// registry of open snapshots. Every read goes through it.
+struct Shared<S: Storage> {
+    io: Arc<PageIo<S>>,
+    /// Decoded committed nodes.
+    cache: Mutex<ClockCache<Arc<Node>>>,
+    epochs: Mutex<Epochs>,
+}
+
+/// Snapshot epochs. A snapshot pins the epoch it was taken in; a page freed
+/// later is tagged with the next epoch, so it may be in use exactly while a
+/// snapshot with a smaller epoch is alive.
+#[derive(Default)]
+struct Epochs {
+    next: u64,
+    live: BTreeMap<u64, usize>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every structure behind these locks is consistent between calls, so a
+    // panic elsewhere while one was held leaves nothing broken.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<S: Storage> Shared<S> {
+    fn payload(&self) -> usize {
+        self.io.payload_size()
+    }
+
+    fn overflow_capacity(&self) -> usize {
+        self.payload() - OVERFLOW_HEADER
+    }
+
+    /// The oldest epoch an open snapshot pins, or `u64::MAX` if none is open.
+    fn oldest_reader(&self) -> u64 {
+        lock(&self.epochs)
+            .live
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(u64::MAX)
+    }
+
+    fn load(&self, child: &Child) -> Result<Arc<Node>> {
+        let id = match child {
+            Child::Mem(node) => return Ok(node.clone()),
+            Child::Page(id) => *id,
+        };
+        if let Some(node) = lock(&self.cache).get(id) {
+            return Ok(node.clone());
+        }
+        // Read without holding the lock, so other readers are not blocked
+        // on this page's I/O.
+        let node = Arc::new(Node::decode(id, &self.io.read_page(id)?)?);
+        lock(&self.cache).insert(id, node.clone());
+        Ok(node)
+    }
+
+    /// How a value of `len` bytes is split: full overflow pages, and the
+    /// bytes left for its tail.
+    fn split(&self, len: usize) -> (usize, usize) {
+        let cap = self.overflow_capacity();
+        (len / cap, len % cap)
+    }
+
+    /// Reads a value stored outside its node. Returns its data (with
+    /// `data`, else nothing) and its overflow pages. The tail is read, and
+    /// its checksum verified, only with `data`.
+    fn read_chain(&self, r: &OutRef, data: bool) -> Result<(Val, Vec<PageId>)> {
+        let len = r.len as usize;
+        let cap = self.overflow_capacity();
+        let (count, tail_len) = self.split(len);
+        if (count > 0) != (r.first != 0) || (tail_len > 0) != r.tail.is_some() {
+            return Err(Error::Corrupt(format!(
+                "reference to a {len}-byte value has the wrong parts"
+            )));
+        }
+        let mut out = Vec::with_capacity(if data { len } else { 0 });
+        let mut pages = Vec::with_capacity(count);
+        let mut id = r.first;
+        for i in 0..count {
+            let page = self.io.read_page(id)?;
+            let next = u64::from_le_bytes(page[..8].try_into().unwrap());
+            if data {
+                out.extend_from_slice(&page[OVERFLOW_HEADER..OVERFLOW_HEADER + cap]);
+            }
+            pages.push(id);
+            let last = i + 1 == count;
+            if last != (next == 0) {
+                return Err(Error::Corrupt(format!(
+                    "overflow page {id}: chain length disagrees with value length"
+                )));
+            }
+            id = next;
+        }
+        if let Some(t) = r.tail {
+            let units: u32 = t.runs().map(|run| run.units).sum();
+            if units as usize != tail_len.div_ceil(UNIT_SIZE)
+                || t.runs().any(|run| run.units == 0)
+                || t.second.is_some() && t.first.units as usize * UNIT_SIZE >= tail_len
+            {
+                return Err(Error::Corrupt(format!(
+                    "tail of a {len}-byte value has the wrong units"
+                )));
+            }
+            if data {
+                let start = out.len();
+                for run in t.runs() {
+                    let want = (run.units as usize * UNIT_SIZE).min(len - out.len());
+                    out.extend(self.io.read_units(run.page, run.unit, want)?);
+                }
+                if tail_crc(t.runs(), &out[start..]) != t.crc {
+                    return Err(Error::Corrupt(format!(
+                        "checksum mismatch in the units of page {}",
+                        t.first.page
+                    )));
+                }
+            }
+        }
+        Ok((out, pages))
+    }
+
+    fn resolve(&self, v: &Stored) -> Result<Val> {
+        match v {
+            Stored::Inline(v) => Ok(v.clone()),
+            Stored::Big(v) => Ok(v.to_vec()),
+            Stored::Overflow(r) => Ok(self.read_chain(r, true)?.0),
+        }
+    }
+
+    fn get(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let mut node = self.load(root)?;
+        loop {
+            let next = match &*node {
+                Node::Leaf { entries } => {
+                    return entries
+                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+                        .ok()
+                        .map(|i| self.resolve(&entries[i].1))
+                        .transpose();
+                }
+                Node::Internal {
+                    pivots,
+                    children,
+                    buffer,
+                } => {
+                    if let Ok(i) = buffer.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                        return match &buffer[i].1 {
+                            Msg::Put(v) => self.resolve(v).map(Some),
+                            Msg::Delete => Ok(None),
+                        };
+                    }
+                    self.load(&children[pivots.partition_point(|p| p.as_slice() <= key)])?
+                }
+            };
+            node = next;
+        }
+    }
+
+    fn range_chunk(
+        &self,
+        root: &Option<Child>,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Chunk> {
+        let Some(root) = root else {
+            return Ok(Chunk::default());
+        };
+        let mut start = start.map(<[u8]>::to_vec);
+        loop {
+            if crate::storage::is_empty_range(as_slice(&start), end) {
+                return Ok(Chunk::default());
+            }
+            // Stop at the leaf's upper pivot, if the range goes past it.
+            let hi = self
+                .leaf_upper_bound(root, as_slice(&start))?
+                .filter(|hi| before_end(hi, end));
+            // The next chunk must start past this one, or a damaged tree
+            // could make an iterator loop forever.
+            if let (Some(hi), Bound::Included(s) | Bound::Excluded(s)) = (&hi, &start)
+                && hi <= s
+            {
+                return Err(Error::Corrupt(format!(
+                    "leaf bound {hi:?} does not advance past {s:?}"
+                )));
+            }
+            let chunk_end = match &hi {
+                Some(hi) => Bound::Excluded(hi.as_slice()),
+                None => end,
+            };
+            let entries = self
+                .collect(root, as_slice(&start), chunk_end)?
+                .into_iter()
+                .map(|(k, v)| Ok((k, self.resolve(&v)?)))
+                .collect::<Result<Vec<_>>>()?;
+            match hi {
+                Some(hi) if entries.is_empty() => start = Bound::Included(hi),
+                rest => return Ok(Chunk { entries, rest }),
+            }
+        }
+    }
+
+    /// The upper bound (exclusive) of the leaf that holds the first keys
+    /// after `start`, or `None` for the last leaf.
+    fn leaf_upper_bound(&self, root: &Child, start: Bound<&[u8]>) -> Result<Option<Key>> {
+        let mut hi = None;
+        let mut node = self.load(root)?;
+        loop {
+            let next = {
+                let Node::Internal {
+                    pivots, children, ..
+                } = &*node
+                else {
+                    return Ok(hi);
+                };
+                let i = match start {
+                    // Keys after an excluded `s` start in the same child as `s`.
+                    Bound::Included(s) | Bound::Excluded(s) => {
+                        pivots.partition_point(|p| p.as_slice() <= s)
+                    }
+                    Bound::Unbounded => 0,
+                };
+                // Inner pivots lie within the outer bounds, so the deepest
+                // one is the tightest.
+                if let Some(p) = pivots.get(i) {
+                    hi = Some(p.clone());
+                }
+                self.load(&children[i])?
+            };
+            node = next;
+        }
+    }
+
+    fn collect(
+        &self,
+        child: &Child,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Vec<(Key, Stored)>> {
+        let in_range = |k: &[u8]| after_start(k, start) && before_end(k, end);
+        let node = self.load(child)?;
+        match &*node {
+            Node::Leaf { entries } => Ok(entries
+                .iter()
+                .filter(|(k, _)| in_range(k))
+                .cloned()
+                .collect()),
+            Node::Internal {
+                pivots,
+                children,
+                buffer,
+            } => {
+                let mut out = Vec::new();
+                for (i, child) in children.iter().enumerate() {
+                    // Child i holds keys in [pivots[i-1], pivots[i]).
+                    let below_start = pivots.get(i).is_some_and(|hi| ends_before(hi, start));
+                    let above_end = i > 0 && !before_end(&pivots[i - 1], end);
+                    if !below_start && !above_end {
+                        out.extend(self.collect(child, start, end)?);
+                    }
+                }
+                let msgs = buffer
+                    .iter()
+                    .filter(|(k, _)| in_range(k))
+                    .cloned()
+                    .collect();
+                // Read-only: what the messages supersede stays allocated.
+                Ok(merge_into_entries(out, msgs, &mut Vec::new()))
+            }
+        }
+    }
+}
+
+/// A read-only view of a tree as it was when [`BeTree::snapshot`] took it.
+/// It reads without any lock on the tree, which may keep changing and
+/// committing: the pages it uses are not reused while it is alive. Keep it
+/// short-lived, since it holds those pages back.
+pub struct TreeSnapshot<S: Storage> {
+    shared: Arc<Shared<S>>,
+    root: Option<Child>,
+    epoch: u64,
+}
+
+impl<S: Storage> TreeSnapshot<S> {
+    /// The value stored under `key`, if any.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.shared.get(&self.root, key)
+    }
+
+    /// Every `(key, value)` pair with a key within the bounds, in key order.
+    pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.iter(start, end).collect()
+    }
+
+    /// Streams the `(key, value)` pairs within the bounds, in key order.
+    pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
+        Iter::new(&self.shared, &self.root, start, end)
+    }
+
+    /// See [`BeTree::range_chunk`].
+    pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
+        self.shared.range_chunk(&self.root, start, end)
+    }
+}
+
+impl<S: Storage> Drop for TreeSnapshot<S> {
+    fn drop(&mut self) {
+        let mut epochs = lock(&self.shared.epochs);
+        if let Some(n) = epochs.live.get_mut(&self.epoch) {
+            *n -= 1;
+            if *n == 0 {
+                epochs.live.remove(&self.epoch);
+            }
+        }
+    }
+}
+
+impl<'a, S: Storage> Iter<'a, S> {
+    fn new(
+        shared: &'a Shared<S>,
+        root: &'a Option<Child>,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Self {
+        Iter {
+            shared,
+            root,
+            buf: Vec::new().into_iter(),
+            next: Some(start.map(<[u8]>::to_vec)),
+            end: end.map(<[u8]>::to_vec),
+        }
+    }
 }
 
 /// An ordered map from byte keys to byte values, stored in one file.
@@ -405,13 +1015,9 @@ pub struct TreeStats {
 /// whole transaction is rolled back before the error is returned.
 pub struct BeTree<S: Storage> {
     pager: Pager<S>,
-    /// The current root, uncommitted changes included. 0 means empty.
-    root: PageId,
-    /// Nodes changed since the last commit, by their new page id.
-    dirty: HashMap<PageId, Node>,
-    /// Decoded committed nodes. A mutex so that reads through `&self` can
-    /// fill it while the tree stays `Sync`.
-    cache: Mutex<ClockCache<Arc<Node>>>,
+    shared: Arc<Shared<S>>,
+    /// The current root, uncommitted changes included. `None` when empty.
+    root: Option<Child>,
 }
 
 impl<S: Storage> BeTree<S> {
@@ -427,27 +1033,24 @@ impl<S: Storage> BeTree<S> {
 
     fn from_pager(pager: Pager<S>) -> Self {
         BeTree {
-            root: pager.header().root,
+            root: committed_root(&pager),
+            shared: Arc::new(Shared {
+                io: pager.io().clone(),
+                cache: Mutex::new(ClockCache::new(DEFAULT_CACHE_PAGES)),
+                epochs: Mutex::default(),
+            }),
             pager,
-            dirty: HashMap::new(),
-            cache: Mutex::new(ClockCache::new(DEFAULT_CACHE_PAGES)),
         }
-    }
-
-    fn cache(&self) -> MutexGuard<'_, ClockCache<Arc<Node>>> {
-        // The cache is consistent between calls, so a panic elsewhere while
-        // it was locked leaves nothing broken.
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Empties the page cache and sets how many pages it may hold
     /// (0 disables it).
     pub fn set_cache_capacity(&mut self, pages: usize) {
-        self.cache().reset(pages);
+        lock(&self.shared.cache).reset(pages);
     }
 
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache().stats()
+        lock(&self.shared.cache).stats()
     }
 
     pub fn pager(&self) -> &Pager<S> {
@@ -463,101 +1066,127 @@ impl<S: Storage> BeTree<S> {
         self.payload() / 8
     }
 
-    /// The most bytes a key and its value may take together.
-    pub fn max_entry_len(&self) -> usize {
+    /// The largest value accepted.
+    pub fn max_value_len(&self) -> usize {
+        MAX_VALUE_LEN
+    }
+
+    /// The most bytes a key and its value may take together and still be
+    /// stored inline, in the node.
+    pub fn max_inline_len(&self) -> usize {
         self.payload() / 4
+    }
+
+    fn overflow_capacity(&self) -> usize {
+        self.shared.overflow_capacity()
+    }
+
+    /// A read-only view of the tree as it is now, uncommitted changes
+    /// included, for reading while the tree changes (from other threads too).
+    pub fn snapshot(&self) -> TreeSnapshot<S> {
+        let mut epochs = lock(&self.shared.epochs);
+        let epoch = epochs.next;
+        epochs.next += 1;
+        *epochs.live.entry(epoch).or_default() += 1;
+        TreeSnapshot {
+            shared: self.shared.clone(),
+            root: self.root.clone(),
+            epoch,
+        }
+    }
+
+    /// Snapshots still open.
+    pub fn open_snapshots(&self) -> usize {
+        lock(&self.shared.epochs).live.values().sum()
+    }
+
+    /// Frees a page the tree no longer uses. Open snapshots may still read
+    /// it, so it waits in limbo until they are gone.
+    fn free_page(&mut self, id: PageId) -> Result<()> {
+        let epoch = lock(&self.shared.epochs).next;
+        self.pager.free_deferred(id, epoch)
+    }
+
+    /// Writes a large value outside the tree: whole overflow pages, then
+    /// the rest in units.
+    fn write_chain(&mut self, value: &[u8]) -> Result<Stored> {
+        let (count, tail_len) = self.shared.split(value.len());
+        let cap = self.overflow_capacity();
+        let (full, rest) = value.split_at(count * cap);
+        let ids: Vec<PageId> = (0..count).map(|_| self.pager.allocate()).collect();
+        let mut page = Vec::with_capacity(self.payload());
+        for (i, chunk) in full.chunks(cap).enumerate() {
+            page.clear();
+            page.extend(ids.get(i + 1).copied().unwrap_or(0).to_le_bytes());
+            page.extend_from_slice(chunk);
+            self.pager.write_page(ids[i], &page)?;
+        }
+        let tail = if tail_len > 0 {
+            let runs = self
+                .pager
+                .allocate_units(tail_len.div_ceil(UNIT_SIZE) as u32);
+            let mut written = 0;
+            for &run in &runs {
+                let part = &rest[written..(written + run.units as usize * UNIT_SIZE).min(tail_len)];
+                self.pager.write_units(run, part)?;
+                written += part.len();
+            }
+            Some(Tail {
+                first: runs[0],
+                second: runs.get(1).copied(),
+                crc: tail_crc(runs.iter().copied(), rest),
+            })
+        } else {
+            None
+        };
+        Ok(Stored::Overflow(OutRef {
+            len: value.len().try_into().expect("bounded by MAX_VALUE_LEN"),
+            first: ids.first().copied().unwrap_or(0),
+            tail,
+        }))
+    }
+
+    /// Frees the pages of superseded values.
+    fn free_values(&mut self, dead: Vec<Stored>) -> Result<()> {
+        for v in dead {
+            if let Stored::Overflow(r) = v {
+                for id in self.shared.read_chain(&r, false)?.1 {
+                    self.free_page(id)?;
+                }
+                if let Some(t) = r.tail {
+                    let epoch = lock(&self.shared.epochs).next;
+                    for run in t.runs() {
+                        self.pager.free_units_deferred(run, epoch)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // ---- reads ----
 
-    fn load(&self, id: PageId) -> Result<NodeRef<'_>> {
-        if let Some(node) = self.dirty.get(&id) {
-            return Ok(NodeRef::Dirty(node));
-        }
-        if let Some(node) = self.cache().get(id) {
-            return Ok(NodeRef::Clean(node.clone()));
-        }
-        // Read without holding the lock, so other readers are not blocked
-        // on this page's I/O.
-        let node = Arc::new(Node::decode(id, &self.pager.read_page(id)?)?);
-        self.cache().insert(id, node.clone());
-        Ok(NodeRef::Clean(node))
-    }
-
     /// The value stored under `key`, if any.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut id = self.root;
-        while id != 0 {
-            let node = self.load(id)?;
-            match &*node {
-                Node::Leaf { entries } => {
-                    return Ok(entries
-                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-                        .ok()
-                        .map(|i| entries[i].1.clone()));
-                }
-                Node::Internal {
-                    pivots,
-                    children,
-                    buffer,
-                } => {
-                    if let Ok(i) = buffer.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                        return Ok(match &buffer[i].1 {
-                            Msg::Put(v) => Some(v.clone()),
-                            Msg::Delete => None,
-                        });
-                    }
-                    id = children[pivots.partition_point(|p| p.as_slice() <= key)];
-                }
-            }
-        }
-        Ok(None)
+        self.shared.get(&self.root, key)
     }
 
     /// Every `(key, value)` pair with a key within the bounds, in key order.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        if self.root == 0 {
-            return Ok(Vec::new());
-        }
-        self.collect(self.root, start, end)
+        self.iter(start, end).collect()
     }
 
-    fn collect(
-        &self,
-        id: PageId,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-    ) -> Result<Vec<(Key, Val)>> {
-        let in_range = |k: &[u8]| after_start(k, start) && before_end(k, end);
-        let node = self.load(id)?;
-        match &*node {
-            Node::Leaf { entries } => Ok(entries
-                .iter()
-                .filter(|(k, _)| in_range(k))
-                .cloned()
-                .collect()),
-            Node::Internal {
-                pivots,
-                children,
-                buffer,
-            } => {
-                let mut out = Vec::new();
-                for (i, &child) in children.iter().enumerate() {
-                    // Child i holds keys in [pivots[i-1], pivots[i]).
-                    let below_start = pivots.get(i).is_some_and(|hi| ends_before(hi, start));
-                    let above_end = i > 0 && !before_end(&pivots[i - 1], end);
-                    if !below_start && !above_end {
-                        out.extend(self.collect(child, start, end)?);
-                    }
-                }
-                let msgs = buffer
-                    .iter()
-                    .filter(|(k, _)| in_range(k))
-                    .cloned()
-                    .collect();
-                Ok(merge_into_entries(out, msgs))
-            }
-        }
+    /// Streams the `(key, value)` pairs with a key within the bounds, in key
+    /// order, one leaf's worth at a time.
+    pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
+        Iter::new(&self.shared, &self.root, start, end)
+    }
+
+    /// The first non-empty part of a range: the entries from `start` up to
+    /// the upper bound of the leaf that holds `start`, or a later leaf if
+    /// that part is empty. `rest` says where to continue.
+    pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
+        self.shared.range_chunk(&self.root, start, end)
     }
 
     // ---- writes ----
@@ -567,12 +1196,15 @@ impl<S: Storage> BeTree<S> {
         if key.len() > self.max_key_len() {
             return Err(Error::InvalidArgument("key too long"));
         }
-        if key.len() + value.len() > self.max_entry_len() {
-            return Err(Error::InvalidArgument(
-                "key and value too large for one page",
-            ));
+        if value.len() > MAX_VALUE_LEN {
+            return Err(Error::InvalidArgument("value too large"));
         }
-        self.write(vec![(key.to_vec(), Msg::Put(value.to_vec()))])
+        let stored = if key.len() + value.len() <= self.max_inline_len() {
+            Stored::Inline(value.to_vec())
+        } else {
+            Stored::Big(Arc::new(value.to_vec()))
+        };
+        self.write(vec![(key.to_vec(), Msg::Put(stored))])
     }
 
     /// Removes `key` if it is present.
@@ -581,6 +1213,41 @@ impl<S: Storage> BeTree<S> {
             return Ok(()); // such a key cannot be stored
         }
         self.write(vec![(key.to_vec(), Msg::Delete)])
+    }
+
+    /// Applies many puts (`Some`) and deletes (`None`) in one pass down the
+    /// tree, which is much cheaper than a call for each: every node on the
+    /// way is rebuilt once per batch, not once per change. A later change to
+    /// a key wins over an earlier one. Nothing changes if any is invalid.
+    pub fn write_batch(&mut self, changes: Vec<(Key, Option<Val>)>) -> Result<()> {
+        let mut msgs = Vec::with_capacity(changes.len());
+        for (key, value) in changes {
+            let msg = match value {
+                // Such a key cannot be stored, so there is nothing to delete.
+                None if key.len() > self.max_key_len() => continue,
+                None => Msg::Delete,
+                Some(_) if key.len() > self.max_key_len() => {
+                    return Err(Error::InvalidArgument("key too long"));
+                }
+                Some(v) if v.len() > MAX_VALUE_LEN => {
+                    return Err(Error::InvalidArgument("value too large"));
+                }
+                Some(v) if key.len() + v.len() <= self.max_inline_len() => {
+                    Msg::Put(Stored::Inline(v))
+                }
+                Some(v) => Msg::Put(Stored::Big(Arc::new(v))),
+            };
+            msgs.push((key, msg));
+        }
+        // Sorted, one message per key, the latest: reversed, a stable sort
+        // puts each key's latest change first, and dedup keeps the first.
+        msgs.reverse();
+        msgs.sort_by(|a, b| a.0.cmp(&b.0));
+        msgs.dedup_by(|later_in_list, kept| later_in_list.0 == kept.0);
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        self.write(msgs)
     }
 
     fn write(&mut self, msgs: Vec<(Key, Msg)>) -> Result<()> {
@@ -592,66 +1259,77 @@ impl<S: Storage> BeTree<S> {
     }
 
     fn try_write(&mut self, msgs: Vec<(Key, Msg)>) -> Result<()> {
-        let pieces = if self.root == 0 {
-            self.store_leaves(merge_into_entries(Vec::new(), msgs))
-        } else {
-            self.apply(self.root, msgs)?
+        let pieces = match self.root.take() {
+            None => self.store_leaves(merge_into_entries(Vec::new(), msgs, &mut Vec::new())),
+            Some(root) => self.apply(root, msgs)?,
         };
         self.root = self.build_root(pieces)?;
         Ok(())
     }
 
-    /// Takes a node out of the tree to change it, releasing its page.
-    fn take(&mut self, id: PageId) -> Result<Node> {
-        // Evict before freeing: once free, the id may be reused for a
-        // different node.
-        let cached = self
-            .cache
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-        let node = match (self.dirty.remove(&id), cached) {
-            (Some(node), _) => node,
-            (None, Some(node)) => Arc::unwrap_or_clone(node),
-            (None, None) => Node::decode(id, &self.pager.read_page(id)?)?,
-        };
-        self.pager.free(id)?;
-        Ok(node)
+    /// Takes a node out of the tree to change it. A committed node's page is
+    /// freed; a node in memory is moved out, or copied if a snapshot shares
+    /// it.
+    fn take(&mut self, child: Child) -> Result<Node> {
+        match child {
+            Child::Mem(node) => Ok(Arc::unwrap_or_clone(node)),
+            Child::Page(id) => {
+                // Take the node out of the cache rather than share it: then
+                // it is usually moved, not copied. Snapshots that still read
+                // the page reread it; it stays intact in limbo until no
+                // snapshot can reach it.
+                let cached = lock(&self.shared.cache).remove(id);
+                let node = match cached {
+                    Some(node) => Arc::unwrap_or_clone(node),
+                    None => Node::decode(id, &self.shared.io.read_page(id)?)?,
+                };
+                self.free_page(id)?;
+                Ok(node)
+            }
+        }
     }
 
-    /// Puts a changed node back under a fresh page id.
-    fn store(&mut self, node: Node) -> PageId {
+    /// Puts a changed node back, in memory until the next commit.
+    fn store(&mut self, node: Node) -> Child {
         debug_assert!(node.size() <= self.payload(), "node overflows its page");
-        let id = self.pager.allocate();
-        self.dirty.insert(id, node);
-        id
+        Child::Mem(Arc::new(node))
     }
 
-    /// Applies sorted messages to the subtree rooted at `id`. Returns the
-    /// nodes that replace it: none if it became empty, several if it split.
-    fn apply(&mut self, id: PageId, msgs: Vec<(Key, Msg)>) -> Result<Vec<Piece>> {
-        match self.take(id)? {
-            Node::Leaf { entries } => Ok(self.store_leaves(merge_into_entries(entries, msgs))),
+    /// True if `child` is a node in memory below the merge threshold.
+    fn underfull_piece(&self, child: &Child) -> bool {
+        matches!(child, Child::Mem(node) if self.is_underfull(node))
+    }
+
+    /// Applies sorted messages to the subtree at `child`. Returns the nodes
+    /// that replace it: none if it became empty, several if it split.
+    fn apply(&mut self, child: Child, msgs: Vec<(Key, Msg)>) -> Result<Vec<Piece>> {
+        let mut dead = Vec::new();
+        let pieces = match self.take(child)? {
+            Node::Leaf { entries } => {
+                self.store_leaves(merge_into_entries(entries, msgs, &mut dead))
+            }
             Node::Internal {
                 pivots,
                 children,
                 buffer,
             } => {
-                let buffer = merge_into_buffer(buffer, msgs);
-                self.fix_internal(pivots, children, buffer)
+                let buffer = merge_into_buffer(buffer, msgs, &mut dead);
+                self.fix_internal(pivots, children, buffer)?
             }
-        }
+        };
+        self.free_values(dead)?;
+        Ok(pieces)
     }
 
     /// Stores entries as as many leaves as they need (none if empty).
-    fn store_leaves(&mut self, entries: Vec<(Key, Val)>) -> Vec<Piece> {
+    fn store_leaves(&mut self, entries: Vec<(Key, Stored)>) -> Vec<Piece> {
         let capacity = self.payload() - NODE_HEADER;
         let total: usize = entries.iter().map(|(k, v)| leaf_entry_size(k, v)).sum();
         // Aim for evenly filled leaves rather than full ones followed by a
         // nearly empty one. Every entry fits in a leaf on its own.
         let target = total.div_ceil(total.div_ceil(capacity).max(1));
         let mut pieces = Vec::new();
-        let mut current: Vec<(Key, Val)> = Vec::new();
+        let mut current: Vec<(Key, Stored)> = Vec::new();
         let mut used = 0;
         for (k, v) in entries {
             let size = leaf_entry_size(&k, &v);
@@ -665,11 +1343,39 @@ impl<S: Storage> BeTree<S> {
         if !current.is_empty() {
             pieces.push(current);
         }
+        // Every piece but the last stops just under the target, so the last
+        // gets the remainder, which can be tiny. Then share the last two
+        // pieces' entries: one leaf if they fit, else two halves.
+        let bytes =
+            |es: &[(Key, Stored)]| es.iter().map(|(k, v)| leaf_entry_size(k, v)).sum::<usize>();
+        if pieces.len() >= 2 && NODE_HEADER + bytes(pieces.last().unwrap()) < self.payload() / 4 {
+            let mut tail = pieces.pop().unwrap();
+            let mut both = pieces.pop().unwrap();
+            both.append(&mut tail);
+            let total = bytes(&both);
+            if total <= capacity {
+                pieces.push(both);
+            } else {
+                // Cut where the first half reaches half the bytes. Each half
+                // is then under half the total plus one entry, which fits.
+                let mut used = 0;
+                let cut = both
+                    .iter()
+                    .position(|(k, v)| {
+                        used += leaf_entry_size(k, v);
+                        used * 2 >= total
+                    })
+                    .map_or(both.len() - 1, |i| (i + 1).min(both.len() - 1));
+                let second = both.split_off(cut.max(1));
+                pieces.push(both);
+                pieces.push(second);
+            }
+        }
         pieces
             .into_iter()
             .map(|entries| Piece {
                 sep: entries[0].0.clone(),
-                id: self.store(Node::Leaf { entries }),
+                child: self.store(Node::Leaf { entries }),
             })
             .collect()
     }
@@ -680,7 +1386,7 @@ impl<S: Storage> BeTree<S> {
     fn fix_internal(
         &mut self,
         mut pivots: Vec<Key>,
-        mut children: Vec<PageId>,
+        mut children: Vec<Child>,
         mut buffer: Vec<(Key, Msg)>,
     ) -> Result<Vec<Piece>> {
         loop {
@@ -688,7 +1394,8 @@ impl<S: Storage> BeTree<S> {
                 // Every child became empty. Messages are only flushed out of
                 // a node together with all others bound for the same child,
                 // so none can be left, but stay correct if one is.
-                let entries = merge_into_entries(Vec::new(), buffer);
+                // An empty entry list has nothing to supersede.
+                let entries = merge_into_entries(Vec::new(), buffer, &mut Vec::new());
                 return Ok(self.store_leaves(entries));
             }
             let node = Node::Internal {
@@ -699,7 +1406,7 @@ impl<S: Storage> BeTree<S> {
             if node.size() <= self.payload() {
                 return Ok(vec![Piece {
                     sep: Vec::new(),
-                    id: self.store(node),
+                    child: self.store(node),
                 }]);
             }
             let pivot_bytes = node.pivot_bytes();
@@ -728,24 +1435,89 @@ impl<S: Storage> BeTree<S> {
                 })
                 .expect("children is not empty");
             let msgs: Vec<_> = buffer.drain(child_msgs(&buffer, &pivots, i)).collect();
-            let pieces = self.apply(children[i], msgs)?;
+            let pieces = self.apply(placeholder(&mut children[i]), msgs)?;
+            let shrank = pieces.len() == 1 && self.underfull_piece(&pieces[0].child);
             if pieces.is_empty() {
                 children.remove(i);
                 if !pivots.is_empty() {
                     pivots.remove(i.saturating_sub(1));
                 }
             } else {
-                children.splice(i..=i, pieces.iter().map(|p| p.id));
-                pivots.splice(i..i, pieces.into_iter().skip(1).map(|p| p.sep));
+                splice_pieces(&mut pivots, &mut children, i..=i, pieces);
+            }
+            let mut at = i;
+            let mut underfull = shrank;
+            while underfull && children.len() > 1 {
+                // Merge with the next sibling, or the previous one for the
+                // last. Two underfull siblings can make another underfull
+                // node, so repeat.
+                let left = at.min(children.len() - 2);
+                underfull = self.merge_children(&mut pivots, &mut children, left)?;
+                at = left;
             }
         }
+    }
+
+    /// Below the merge threshold. Says nothing about the root, which has no
+    /// siblings.
+    fn is_underfull(&self, node: &Node) -> bool {
+        match node {
+            Node::Leaf { .. } => node.size() < self.payload() / 4,
+            Node::Internal { .. } => node.pivot_bytes() < self.payload() / 8,
+        }
+    }
+
+    /// Merges `children[left]` and `children[left + 1]` and re-splits the
+    /// result if it is too big. Returns true if the result is a single
+    /// underfull node, now at `children[left]`. Siblings are at the same depth, so they are
+    /// both leaves or both internal. The parent's buffered messages stay
+    /// valid: the merged node covers both key ranges.
+    fn merge_children(
+        &mut self,
+        pivots: &mut Vec<Key>,
+        children: &mut Vec<Child>,
+        left: usize,
+    ) -> Result<bool> {
+        let sep = pivots.remove(left);
+        let a = self.take(placeholder(&mut children[left]))?;
+        let b = self.take(placeholder(&mut children[left + 1]))?;
+        let pieces = match (a, b) {
+            (Node::Leaf { entries: mut ea }, Node::Leaf { entries: eb }) => {
+                ea.extend(eb);
+                self.store_leaves(ea)
+            }
+            (
+                Node::Internal {
+                    pivots: mut pa,
+                    children: mut ca,
+                    buffer: mut ba,
+                },
+                Node::Internal {
+                    pivots: pb,
+                    children: cb,
+                    buffer: bb,
+                },
+            ) => {
+                // `sep` separates the last child of `a` from the first of `b`.
+                pa.push(sep);
+                pa.extend(pb);
+                ca.extend(cb);
+                ba.extend(bb);
+                self.fix_internal(pa, ca, ba)?
+            }
+            _ => return Err(Error::Corrupt("sibling nodes at different depths".into())),
+        };
+        debug_assert!(!pieces.is_empty(), "siblings are never empty");
+        let underfull = pieces.len() == 1 && self.underfull_piece(&pieces[0].child);
+        splice_pieces(pivots, children, left..=left + 1, pieces);
+        Ok(underfull)
     }
 
     /// Splits an internal node in two by pivot bytes, then fixes each half.
     fn split_internal(
         &mut self,
         mut pivots: Vec<Key>,
-        mut children: Vec<PageId>,
+        mut children: Vec<Child>,
         mut buffer: Vec<(Key, Msg)>,
     ) -> Result<Vec<Piece>> {
         debug_assert!(children.len() >= 2);
@@ -773,29 +1545,40 @@ impl<S: Storage> BeTree<S> {
 
     /// Turns the pieces left after changing the root into a single root,
     /// adding levels while there are several pieces and removing levels that
-    /// only pass through to one child.
-    fn build_root(&mut self, mut pieces: Vec<Piece>) -> Result<PageId> {
+    /// only pass through to one child (pushing down any messages they hold).
+    fn build_root(&mut self, mut pieces: Vec<Piece>) -> Result<Option<Child>> {
         while pieces.len() > 1 {
-            let children = pieces.iter().map(|p| p.id).collect();
-            let pivots = pieces.into_iter().skip(1).map(|p| p.sep).collect();
+            let (pivots, children) = unzip_pieces(pieces);
             pieces = self.fix_internal(pivots, children, Vec::new())?;
         }
         let Some(piece) = pieces.pop() else {
-            return Ok(0);
+            return Ok(None);
         };
-        let mut root = piece.id;
-        while let Some(Node::Internal {
-            children, buffer, ..
-        }) = self.dirty.get(&root)
+        let mut root = piece.child;
+        while let Child::Mem(node) = &root
+            && let Node::Internal { children, .. } = &**node
+            && children.len() == 1
         {
-            if children.len() != 1 || !buffer.is_empty() {
-                break;
+            let Node::Internal {
+                mut children,
+                buffer,
+                ..
+            } = self.take(root)?
+            else {
+                unreachable!("checked above");
+            };
+            let child = children.pop().expect("one child");
+            if buffer.is_empty() {
+                root = child;
+            } else {
+                // Push the messages into the only child and build again, so
+                // the tree loses this level and the child gets siblings or
+                // becomes the root.
+                let pieces = self.apply(child, buffer)?;
+                return self.build_root(pieces);
             }
-            let child = children[0];
-            self.take(root)?;
-            root = child;
         }
-        Ok(root)
+        Ok(Some(root))
     }
 
     // ---- transactions ----
@@ -808,69 +1591,147 @@ impl<S: Storage> BeTree<S> {
     /// Like [`BeTree::commit`], and records in the header that the tree now
     /// includes every log transaction up to `txn`.
     pub fn commit_checkpoint(&mut self, txn: u64) -> Result<()> {
-        let mut ids: Vec<_> = self.dirty.keys().copied().collect();
-        ids.sort_unstable(); // write in file order
-        for id in ids {
-            self.pager.write_page(id, &self.dirty[&id].encode())?;
+        // Pages no open snapshot can still read may be reused from now on.
+        let reclaimed = self.pager.reclaim(self.shared.oldest_reader());
+        {
+            let mut cache = lock(&self.shared.cache);
+            for id in reclaimed {
+                cache.remove(id);
+            }
         }
-        self.pager.commit_checkpoint(self.root, txn)?;
+        let mut written = Vec::new();
+        // On an error the pager is poisoned. The root may then be partly
+        // written, but every node keeps its contents either way.
+        let mut root = self.root.take();
+        let result = match &mut root {
+            Some(child) => self.write_child(child, &mut written),
+            None => Ok(()),
+        };
+        self.root = root;
+        result?;
+        let root_id = match &self.root {
+            Some(Child::Page(id)) => *id,
+            Some(Child::Mem(_)) => unreachable!("write_child returns pages"),
+            None => 0,
+        };
+        self.pager.commit_checkpoint(root_id, txn)?;
         // The new nodes are committed now, and are the most recently used.
-        let cache = self.cache.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for (id, node) in self.dirty.drain() {
-            cache.insert(id, Arc::new(node));
+        let mut cache = lock(&self.shared.cache);
+        for (id, node) in written {
+            cache.insert(id, node);
+        }
+        Ok(())
+    }
+
+    /// Writes a node held in memory, its children first, to a new page, and
+    /// turns `child` into a reference to it. Committed nodes are left as they
+    /// are.
+    ///
+    /// Only a node whose contents change is copied, and only if a snapshot
+    /// shares it: an internal node (its children become page ids) or one that
+    /// holds large values not yet written. Most nodes are leaves of small
+    /// values, which are written and kept as they are.
+    fn write_child(
+        &mut self,
+        child: &mut Child,
+        written: &mut Vec<(PageId, Arc<Node>)>,
+    ) -> Result<()> {
+        let Child::Mem(node) = child else {
+            return Ok(());
+        };
+        if changes_when_written(node) {
+            match Arc::make_mut(node) {
+                Node::Leaf { entries } => {
+                    for (_, v) in entries {
+                        self.write_value(v)?;
+                    }
+                }
+                Node::Internal {
+                    children, buffer, ..
+                } => {
+                    for c in children {
+                        self.write_child(c, written)?;
+                    }
+                    for (_, m) in buffer {
+                        if let Msg::Put(v) = m {
+                            self.write_value(v)?;
+                        }
+                    }
+                }
+            }
+        }
+        let id = self.pager.allocate();
+        self.pager.write_page(id, &node.encode())?;
+        let Child::Mem(node) = std::mem::replace(child, Child::Page(id)) else {
+            unreachable!("matched above");
+        };
+        written.push((id, node));
+        Ok(())
+    }
+
+    /// Writes a large value held in memory to overflow pages.
+    fn write_value(&mut self, v: &mut Stored) -> Result<()> {
+        if let Stored::Big(value) = v {
+            *v = self.write_chain(value)?;
         }
         Ok(())
     }
 
     /// Drops every change since the last commit.
     pub fn rollback(&mut self) {
-        self.dirty.clear();
         self.pager.rollback();
-        self.root = self.pager.header().root;
+        self.root = committed_root(&self.pager);
     }
 
     // ---- integrity ----
 
     /// Walks the whole tree and verifies its invariants: keys sorted and
     /// within their pivots' bounds, nodes within their pages, all leaves at
-    /// the same depth, no page reachable twice or listed as free.
+    /// the same depth, no page reachable twice or listed as free, and every
+    /// live unit referenced by exactly one value.
     pub fn check(&self) -> Result<TreeStats> {
         let mut stats = TreeStats::default();
-        if self.root == 0 {
-            self.check_cache(&HashSet::new())?;
-            return Ok(stats);
+        let mut seen = Reached::default();
+        if let Some(root) = &self.root {
+            let mut leaf_depth = None;
+            self.check_node(root, None, None, 1, &mut seen, &mut leaf_depth, &mut stats)?;
+            stats.depth = leaf_depth.unwrap_or(0);
         }
-        let mut seen = HashSet::new();
-        let mut leaf_depth = None;
-        self.check_node(
-            self.root,
-            None,
-            None,
-            1,
-            &mut seen,
-            &mut leaf_depth,
-            &mut stats,
-        )?;
-        stats.pages = seen.len();
-        stats.depth = leaf_depth.unwrap_or(0);
-        self.check_cache(&seen)?;
+        let live: BTreeMap<PageId, u128> = self.pager.unit_pages().collect();
+        if live != seen.units {
+            let page = live
+                .keys()
+                .chain(seen.units.keys())
+                .find(|id| live.get(id) != seen.units.get(id))
+                .expect("the maps differ");
+            return Err(Error::Corrupt(format!(
+                "unit page {page}: live units {:#b}, referenced {:#b}",
+                live.get(page).unwrap_or(&0),
+                seen.units.get(page).unwrap_or(&0)
+            )));
+        }
+        if let Some(id) = seen.units.keys().find(|id| seen.pages.contains(id)) {
+            return Err(Error::Corrupt(format!(
+                "unit page {id} is also a node or overflow page"
+            )));
+        }
+        stats.unit_pages = seen.units.len();
+        stats.pages = seen.pages.len() + seen.units.len();
+        self.check_cache(&seen.pages)?;
         Ok(stats)
     }
 
-    /// Every cached node must be reachable, committed, and equal to its page.
+    /// Every cached node must be reachable (or in limbo, where snapshots
+    /// may still read it), and equal to its page.
     fn check_cache(&self, reachable: &HashSet<PageId>) -> Result<()> {
-        let cached: Vec<(PageId, Arc<Node>)> = self
-            .cache()
+        let cached: Vec<(PageId, Arc<Node>)> = lock(&self.shared.cache)
             .iter()
             .map(|(id, node)| (id, node.clone()))
             .collect();
         for (id, node) in cached {
             let bad = |what: &str| Err(Error::Corrupt(format!("cached page {id}: {what}")));
-            if !reachable.contains(&id) {
-                return bad("not reachable from the root");
-            }
-            if self.dirty.contains_key(&id) {
-                return bad("also in the dirty set");
+            if !reachable.contains(&id) && !self.pager.in_limbo(id) {
+                return bad("neither reachable from the root nor in limbo");
             }
             if Node::decode(id, &self.pager.read_page(id)?)? != *node {
                 return bad("differs from the page on disk");
@@ -879,27 +1740,91 @@ impl<S: Storage> BeTree<S> {
         Ok(())
     }
 
+    /// A value is inline exactly when its entry fits the inline limit, and
+    /// an overflow chain has the right length and pages of its own.
+    fn check_value(
+        &self,
+        node: &str,
+        k: &[u8],
+        v: &Stored,
+        seen: &mut Reached,
+        stats: &mut TreeStats,
+    ) -> Result<()> {
+        let bad = |what: String| Err(Error::Corrupt(format!("{node}, key {k:?}: {what}")));
+        match v {
+            Stored::Inline(v) => {
+                if k.len() + v.len() > self.max_inline_len() {
+                    return bad("inline value over the inline limit".into());
+                }
+            }
+            Stored::Big(v) => {
+                if k.len() + v.len() <= self.max_inline_len() || v.len() > MAX_VALUE_LEN {
+                    return bad(format!("large value of {} bytes", v.len()));
+                }
+                stats.overflow_values += 1;
+            }
+            Stored::Overflow(r) => {
+                let len = r.len as usize;
+                if k.len() + len <= self.max_inline_len() || len > MAX_VALUE_LEN {
+                    return bad(format!("overflow value of {len} bytes"));
+                }
+                // Reading it checks its parts and the tail's checksum.
+                let pages = self.shared.read_chain(r, true)?.1;
+                for run in r.tail.iter().flat_map(Tail::runs) {
+                    let used = seen.units.entry(run.page).or_default();
+                    if *used & run_mask(run) != 0 {
+                        return bad(format!("units of page {} referenced twice", run.page));
+                    }
+                    *used |= run_mask(run);
+                }
+                for id in pages {
+                    if !seen.pages.insert(id) {
+                        return bad(format!("overflow page {id} reachable twice"));
+                    }
+                    if self.pager.is_free(id) {
+                        return bad(format!("overflow page {id} is on the free list"));
+                    }
+                    stats.overflow_pages += 1;
+                }
+                stats.overflow_values += 1;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_node(
         &self,
-        id: PageId,
+        child: &Child,
         lo: Option<&[u8]>,
         hi: Option<&[u8]>,
         depth: usize,
-        seen: &mut HashSet<PageId>,
+        seen: &mut Reached,
         leaf_depth: &mut Option<usize>,
         stats: &mut TreeStats,
     ) -> Result<()> {
-        let bad = |what: String| Err(Error::Corrupt(format!("page {id}: {what}")));
-        if !seen.insert(id) {
-            return bad("reachable twice".into());
+        let id = match child {
+            Child::Page(id) => format!("page {id}"),
+            Child::Mem(_) => format!("node in memory at depth {depth}"),
+        };
+        let bad = |what: String| Err(Error::Corrupt(format!("{id}: {what}")));
+        match child {
+            Child::Page(page) => {
+                if !seen.pages.insert(*page) {
+                    return bad("reachable twice".into());
+                }
+                if self.pager.is_free(*page) {
+                    return bad("reachable but on the free list".into());
+                }
+            }
+            Child::Mem(_) => stats.memory_nodes += 1,
         }
-        if self.pager.is_free(id) {
-            return bad("reachable but on the free list".into());
-        }
-        let node = self.load(id)?;
+        let node = self.shared.load(child)?;
         if node.size() > self.payload() {
             return bad("node overflows its page".into());
+        }
+        if depth > 1 && self.is_underfull(&node) {
+            stats.underfull_nodes += 1;
         }
         let in_bounds = |k: &[u8]| lo.is_none_or(|lo| k >= lo) && hi.is_none_or(|hi| k < hi);
         match &*node {
@@ -912,6 +1837,9 @@ impl<S: Storage> BeTree<S> {
                 }
                 if let Some((k, _)) = entries.iter().find(|(k, _)| !in_bounds(k)) {
                     return bad(format!("key {k:?} outside its pivots"));
+                }
+                for (k, v) in entries {
+                    self.check_value(&id, k, v, seen, stats)?;
                 }
                 stats.leaf_entries += entries.len();
             }
@@ -932,8 +1860,13 @@ impl<S: Storage> BeTree<S> {
                 if let Some((k, _)) = buffer.iter().find(|(k, _)| !in_bounds(k)) {
                     return bad(format!("buffered key {k:?} outside its pivots"));
                 }
+                for (k, m) in buffer {
+                    if let Msg::Put(v) = m {
+                        self.check_value(&id, k, v, seen, stats)?;
+                    }
+                }
                 stats.buffered_messages += buffer.len();
-                for (i, &child) in children.iter().enumerate() {
+                for (i, child) in children.iter().enumerate() {
                     let clo = if i == 0 {
                         lo
                     } else {
@@ -945,6 +1878,64 @@ impl<S: Storage> BeTree<S> {
             }
         }
         Ok(())
+    }
+}
+
+/// The root of the last commit.
+fn committed_root<S: Storage>(pager: &Pager<S>) -> Option<Child> {
+    match pager.header().root {
+        0 => None,
+        id => Some(Child::Page(id)),
+    }
+}
+
+/// Moves a child out of its slot, leaving a placeholder that the caller
+/// replaces. Moving rather than cloning lets `take` reuse a node in memory
+/// that nothing else shares.
+fn placeholder(slot: &mut Child) -> Child {
+    std::mem::replace(slot, Child::Page(0))
+}
+
+/// Replaces `children[range]` with the pieces, and the pivots between them.
+fn splice_pieces(
+    pivots: &mut Vec<Key>,
+    children: &mut Vec<Child>,
+    range: std::ops::RangeInclusive<usize>,
+    pieces: Vec<Piece>,
+) {
+    let at = *range.start();
+    let (seps, kids) = unzip_pieces(pieces);
+    children.splice(range, kids);
+    pivots.splice(at..at, seps);
+}
+
+/// The pivots between pieces (every piece's `sep` but the first) and their
+/// children.
+fn unzip_pieces(pieces: Vec<Piece>) -> (Vec<Key>, Vec<Child>) {
+    let mut seps = Vec::with_capacity(pieces.len());
+    let mut children = Vec::with_capacity(pieces.len());
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i > 0 {
+            seps.push(piece.sep);
+        }
+        children.push(piece.child);
+    }
+    (seps, children)
+}
+
+/// True if writing `node` changes it: it references nodes or large values
+/// that are still in memory.
+fn changes_when_written(node: &Node) -> bool {
+    match node {
+        Node::Leaf { entries } => entries.iter().any(|(_, v)| matches!(v, Stored::Big(_))),
+        Node::Internal {
+            children, buffer, ..
+        } => {
+            children.iter().any(|c| matches!(c, Child::Mem(_)))
+                || buffer
+                    .iter()
+                    .any(|(_, m)| matches!(m, Msg::Put(Stored::Big(_))))
+        }
     }
 }
 
@@ -967,14 +1958,53 @@ mod tests {
         let nodes = [
             Node::Leaf { entries: vec![] },
             Node::Leaf {
-                entries: vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), vec![])],
+                entries: vec![
+                    (b"a".to_vec(), Stored::Inline(b"1".to_vec())),
+                    (b"b".to_vec(), Stored::Inline(vec![])),
+                    (
+                        b"c".to_vec(),
+                        Stored::Overflow(OutRef {
+                            len: 5000,
+                            first: 7,
+                            tail: Some(Tail {
+                                first: UnitRun {
+                                    page: 12,
+                                    unit: 3,
+                                    units: 1,
+                                },
+                                second: Some(UnitRun {
+                                    page: 14,
+                                    unit: 0,
+                                    units: 2,
+                                }),
+                                crc: 0xdead_beef,
+                            }),
+                        }),
+                    ),
+                ],
             },
             Node::Internal {
                 pivots: vec![b"m".to_vec()],
-                children: vec![3, 9],
+                children: vec![Child::Page(3), Child::Page(9)],
                 buffer: vec![
                     (b"a".to_vec(), Msg::Delete),
-                    (b"z".to_vec(), Msg::Put(b"v".to_vec())),
+                    (
+                        b"o".to_vec(),
+                        Msg::Put(Stored::Overflow(OutRef {
+                            len: 1,
+                            first: 0,
+                            tail: Some(Tail {
+                                first: UnitRun {
+                                    page: 2,
+                                    unit: 0,
+                                    units: 1,
+                                },
+                                second: None,
+                                crc: 1,
+                            }),
+                        })),
+                    ),
+                    (b"z".to_vec(), Msg::Put(Stored::Inline(b"v".to_vec()))),
                 ],
             },
         ];
@@ -982,12 +2012,28 @@ mod tests {
             assert_eq!(Node::decode(1, &n.encode()).unwrap(), n);
             // Trailing zero padding, as stored in a page, is ignored.
             let mut padded = n.encode();
-            padded.resize(64, 0);
+            padded.resize(padded.len() + 64, 0);
             assert_eq!(Node::decode(1, &padded).unwrap(), n);
         }
         assert!(Node::decode(1, &[9, 0, 0, 0, 0]).is_err());
         assert!(Node::decode(1, &[LEAF, 1, 0, 0, 0, 5, 0]).is_err());
         assert!(Node::decode(1, &[INTERNAL, 0, 0, 0, 0]).is_err());
+        // References of length 0, or with neither pages nor a tail, are
+        // invalid.
+        let leaf = |len: u32, first: u64, tail: u64| {
+            let mut page = vec![LEAF, 1, 0, 0, 0, 1, 0, 0xFF, 0xFF, b'k'];
+            page.extend(len.to_le_bytes());
+            page.extend(first.to_le_bytes());
+            page.extend(tail.to_le_bytes());
+            page.extend([0, 1]);
+            page.extend([0u8; 10]);
+            page.extend(0u32.to_le_bytes());
+            page
+        };
+        assert!(Node::decode(1, &leaf(10, 3, 0)).is_ok());
+        assert!(Node::decode(1, &leaf(10, 0, 4)).is_ok());
+        assert!(Node::decode(1, &leaf(0, 3, 0)).is_err());
+        assert!(Node::decode(1, &leaf(10, 0, 0)).is_err());
     }
 
     #[test]
@@ -1099,7 +2145,7 @@ mod tests {
         let p = t.pager();
         assert_eq!(
             p.page_count() as usize,
-            1 + stats.pages + p.free_page_count() + p.freelist_page_count()
+            1 + stats.pages + p.free_page_count() + p.meta_page_count()
         );
     }
 
@@ -1136,12 +2182,63 @@ mod tests {
     }
 
     #[test]
+    fn batches_apply_the_latest_change_to_each_key() {
+        let mut t = tree();
+        t.put(&key(1), b"old").unwrap();
+        t.put(&key(2), b"kept").unwrap();
+        let big = vec![7; t.max_inline_len()];
+        t.write_batch(vec![
+            (key(3), Some(b"a".to_vec())),
+            (key(1), None),
+            (key(3), Some(b"b".to_vec())),
+            (key(4), Some(big.clone())),
+            (key(1), Some(b"new".to_vec())),
+            (key(5), Some(b"gone".to_vec())),
+            (key(5), None),
+        ])
+        .unwrap();
+        assert_eq!(t.get(&key(1)).unwrap(), Some(b"new".to_vec()));
+        assert_eq!(t.get(&key(2)).unwrap(), Some(b"kept".to_vec()));
+        assert_eq!(t.get(&key(3)).unwrap(), Some(b"b".to_vec()));
+        assert_eq!(t.get(&key(4)).unwrap(), Some(big));
+        assert_eq!(t.get(&key(5)).unwrap(), None);
+        t.write_batch(Vec::new()).unwrap();
+        t.commit().unwrap();
+        t.check().unwrap();
+        assert_no_leaks(&t);
+    }
+
+    #[test]
+    fn an_invalid_batch_changes_nothing() {
+        let mut t = tree();
+        t.put(&key(1), b"uncommitted").unwrap();
+        let long_key = vec![b'k'; t.max_key_len() + 1];
+        let err = t.write_batch(vec![
+            (key(2), Some(b"v".to_vec())),
+            (long_key.clone(), Some(b"v".to_vec())),
+        ]);
+        assert!(matches!(err, Err(Error::InvalidArgument(_))));
+        let err = t.write_batch(vec![
+            (key(2), Some(b"v".to_vec())),
+            (key(3), Some(vec![0; MAX_VALUE_LEN + 1])),
+        ]);
+        assert!(matches!(err, Err(Error::InvalidArgument(_))));
+        // Earlier changes survive: a rejected batch is not a failed write.
+        assert_eq!(t.get(&key(1)).unwrap(), Some(b"uncommitted".to_vec()));
+        assert_eq!(t.get(&key(2)).unwrap(), None);
+        // A key too long to store cannot be present, so deleting it is a
+        // no-op, as with `delete`.
+        t.write_batch(vec![(long_key, None), (key(2), Some(b"v".to_vec()))])
+            .unwrap();
+        assert_eq!(t.get(&key(2)).unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
     fn rejects_oversized_entries() {
         let mut t = tree();
         let long_key = vec![b'k'; t.max_key_len() + 1];
         assert!(t.put(&long_key, b"").is_err());
-        assert!(t.put(b"k", &vec![0; t.max_entry_len()]).is_err());
-        t.put(b"k", &vec![0; t.max_entry_len() - 1]).unwrap();
+        assert!(t.put(b"k", &vec![0; MAX_VALUE_LEN + 1]).is_err());
         t.put(&vec![b'k'; t.max_key_len()], b"").unwrap();
         t.check().unwrap();
     }
@@ -1149,7 +2246,7 @@ mod tests {
     #[test]
     fn handles_maximum_size_entries() {
         let mut t = tree();
-        let v = vec![7u8; t.max_entry_len() - 10];
+        let v = vec![7u8; t.max_inline_len() - 10];
         for i in 0..300u32 {
             t.put(&format!("{i:010}").into_bytes(), &v).unwrap();
         }
@@ -1164,5 +2261,491 @@ mod tests {
             150,
             "{stats:?}"
         );
+    }
+
+    /// Every page is the header, live, free, or part of the free list.
+    fn assert_no_leaks(t: &BeTree<MemStorage>) -> TreeStats {
+        let stats = t.check().unwrap();
+        let p = t.pager();
+        assert_eq!(
+            p.page_count() as usize,
+            1 + stats.pages + p.free_page_count() + p.meta_page_count(),
+            "pages leaked: {stats:?}"
+        );
+        stats
+    }
+
+    fn big(seed: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31) ^ seed)
+            .collect()
+    }
+
+    #[test]
+    fn values_over_the_inline_limit_go_to_overflow_pages() {
+        let mut t = tree();
+        let inline = t.max_inline_len();
+        t.put(b"k1", &big(1, inline - 2)).unwrap(); // exactly at the limit
+        t.put(b"k2", &big(2, inline - 1)).unwrap(); // one byte over
+        let cap = t.overflow_capacity();
+        for (i, len) in [cap, cap + 1, 3 * cap, 100_000].into_iter().enumerate() {
+            t.put(format!("v{i}").as_bytes(), &big(i as u8, len))
+                .unwrap();
+        }
+        let stats = assert_no_leaks(&t);
+        assert_eq!(stats.overflow_values, 5);
+        assert_eq!(stats.overflow_pages, 0, "held in memory until the commit");
+        let check = |t: &BeTree<MemStorage>| {
+            assert_eq!(t.get(b"k1").unwrap(), Some(big(1, inline - 2)));
+            assert_eq!(t.get(b"k2").unwrap(), Some(big(2, inline - 1)));
+            assert_eq!(t.get(b"v3").unwrap(), Some(big(3, 100_000)));
+            let all = t.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+            assert_eq!(all.len(), 6);
+            assert_eq!(all[2], (b"v0".to_vec(), big(0, cap)));
+        };
+        check(&t);
+        t.commit().unwrap();
+        check(&t);
+        let stats = assert_no_leaks(&t);
+        assert_eq!(stats.overflow_values, 5);
+        // Whole pages for whole multiples of a page's capacity; the rest,
+        // and values under a page, in units.
+        assert_eq!(
+            stats.overflow_pages,
+            1 + 1 + 3 + 100_000 / cap,
+            "chains use the fewest pages"
+        );
+        // Tails: k2 (one unit), v1 (1 byte: one unit), v3 (two units).
+        assert!(stats.unit_pages <= 3, "{stats:?}");
+        assert_eq!(
+            t.pager()
+                .unit_pages()
+                .map(|(_, m)| m.count_ones())
+                .sum::<u32>(),
+            4
+        );
+        let t = BeTree::open(MemStorage::from_vec(t.pager().storage().to_vec())).unwrap();
+        check(&t);
+        assert_no_leaks(&t);
+    }
+
+    #[test]
+    fn superseded_large_values_free_their_pages() {
+        let mut t = tree();
+        // Overwrite and delete across commits, with enough small entries
+        // that messages are buffered and flushed, not applied at once.
+        for round in 0..20u8 {
+            for i in 0..40u32 {
+                t.put(&key(i), &big(round, 3000 + i as usize)).unwrap();
+            }
+            for i in 0..200u32 {
+                t.put(&key(1000 + i), &[round; 30]).unwrap();
+            }
+            if round % 3 == 0 {
+                for i in (0..40u32).step_by(3) {
+                    t.delete(&key(i)).unwrap();
+                }
+            }
+            t.commit().unwrap();
+            assert_no_leaks(&t);
+        }
+        let stats = assert_no_leaks(&t);
+        assert!(
+            stats.overflow_values >= 40,
+            "hidden messages may keep theirs"
+        );
+        // Steady churn reaches a fixed size instead of growing every round.
+        let size = t.pager().page_count();
+        for round in 20..30u8 {
+            for i in 0..40u32 {
+                t.put(&key(i), &big(round, 3000 + i as usize)).unwrap();
+            }
+            t.commit().unwrap();
+        }
+        assert!(
+            t.pager().page_count() <= size + size / 4,
+            "file keeps growing"
+        );
+
+        for i in 0..40u32 {
+            t.delete(&key(i)).unwrap();
+            assert_eq!(t.get(&key(i)).unwrap(), None);
+        }
+        for i in 0..200u32 {
+            t.delete(&key(1000 + i)).unwrap();
+        }
+        t.commit().unwrap();
+        // Deletes may still wait in buffers above the values they hide,
+        // which keep their pages until the deletes reach them; nothing leaks.
+        assert_no_leaks(&t);
+    }
+
+    #[test]
+    fn values_overwritten_before_the_commit_never_reach_the_file() {
+        let mut t = tree();
+        for round in 1..10 {
+            t.put(b"k", &big(round, 50_000)).unwrap();
+        }
+        assert_eq!(
+            t.pager().page_count(),
+            1,
+            "nothing is allocated before the commit"
+        );
+        assert_eq!(t.get(b"k").unwrap(), Some(big(9, 50_000)));
+        t.commit().unwrap();
+        let stats = assert_no_leaks(&t);
+        assert_eq!(stats.overflow_values, 1, "only the last value is written");
+        assert_eq!(t.get(b"k").unwrap(), Some(big(9, 50_000)));
+    }
+
+    #[test]
+    fn rollback_forgets_overflow_pages() {
+        let mut t = tree();
+        t.put(b"a", &big(1, 20_000)).unwrap();
+        t.commit().unwrap();
+        t.put(b"a", &big(2, 20_000)).unwrap();
+        t.put(b"b", &big(3, 20_000)).unwrap();
+        t.rollback();
+        assert_eq!(t.get(b"a").unwrap(), Some(big(1, 20_000)));
+        assert_eq!(t.get(b"b").unwrap(), None);
+        assert_no_leaks(&t);
+        t.put(b"c", &big(4, 20_000)).unwrap();
+        t.commit().unwrap();
+        assert_no_leaks(&t);
+    }
+
+    #[test]
+    fn a_damaged_overflow_chain_is_reported() {
+        let mut t = tree();
+        t.put(b"k", &big(1, 10_000)).unwrap();
+        t.commit().unwrap();
+        let root = t.root.clone().unwrap();
+        let Some(Node::Leaf { entries }) = t.shared.load(&root).ok().map(|n| (*n).clone()) else {
+            panic!("root is a leaf");
+        };
+        let Stored::Overflow(OutRef { first, .. }) = entries[0].1 else {
+            panic!("stored in overflow pages");
+        };
+        // Cut the chain short: the first page claims to be the last.
+        let mut page = t.pager().read_page(first).unwrap();
+        page[..8].fill(0);
+        t.pager().write_page(first, &page).unwrap();
+        assert!(matches!(t.get(b"k"), Err(Error::Corrupt(_))));
+        assert!(t.check().is_err());
+        // A flipped byte fails the page checksum.
+        let mut image = t.pager().storage().to_vec();
+        image[(first as usize) * MIN_PAGE_SIZE as usize + 100] ^= 1;
+        let t = BeTree::open(MemStorage::from_vec(image)).unwrap();
+        assert!(matches!(t.get(b"k"), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn a_damaged_tail_is_reported() {
+        let mut t = tree();
+        t.put(b"k", &big(1, 700)).unwrap(); // under a page: only a tail
+        t.commit().unwrap();
+        let (page, mask) = t.pager().unit_pages().next().unwrap();
+        assert_eq!(mask, 0b11);
+        let mut image = t.pager().storage().to_vec();
+        image[page as usize * MIN_PAGE_SIZE as usize + 600] ^= 1;
+        let t = BeTree::open(MemStorage::from_vec(image)).unwrap();
+        assert!(matches!(t.get(b"k"), Err(Error::Corrupt(_))));
+        assert!(t.check().is_err());
+    }
+
+    #[test]
+    fn snapshots_keep_tails_whose_units_were_freed() {
+        // 4 KiB pages hold 8 units: several tails share each page, and the
+        // pages stay in use, so only the freed units wait for the snapshot.
+        let mut t = BeTree::create(MemStorage::new(), 4096).unwrap();
+        for i in 0..60u32 {
+            t.put(&key(i), &big(1, 1100)).unwrap();
+        }
+        t.commit().unwrap();
+        let snap = t.snapshot();
+        let expected = snap.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+        for round in 2..6u8 {
+            // Every other key: its neighbor in the unit page stays live.
+            for i in (0..60u32).step_by(2) {
+                t.put(&key(i), &big(round, 1100)).unwrap();
+            }
+            t.commit().unwrap();
+            assert_eq!(
+                snap.range(Bound::Unbounded, Bound::Unbounded).unwrap(),
+                expected
+            );
+        }
+        drop(snap);
+        t.commit().unwrap();
+        assert_no_leaks(&t);
+    }
+
+    #[test]
+    fn values_under_a_page_share_pages() {
+        let mut t = BeTree::create(MemStorage::new(), 4096).unwrap();
+        let mut data = 0;
+        for i in 0..400u32 {
+            // 1.1 KB to 3.9 KB: each used to take a whole 4 KB page.
+            let len = 1100 + (i as usize * 997) % 2800;
+            t.put(&key(i), &big(i as u8, len)).unwrap();
+            data += len;
+        }
+        t.commit().unwrap();
+        let stats = assert_no_leaks(&t);
+        let file = t.pager().page_count() as usize * 4096;
+        assert!(file * 10 < data * 13, "{file} bytes for {data}: {stats:?}");
+        assert_eq!(stats.overflow_pages, 0);
+        for i in 0..400u32 {
+            let len = 1100 + (i as usize * 997) % 2800;
+            assert_eq!(t.get(&key(i)).unwrap(), Some(big(i as u8, len)));
+        }
+    }
+
+    #[test]
+    fn ranges_stream_in_chunks_of_one_leaf() {
+        let mut t = tree();
+        for i in 0..3000u32 {
+            t.put(&key(i), &[1; 20]).unwrap();
+        }
+        // A deleted stretch, partly still as buffered deletes.
+        for i in 1000..2200u32 {
+            t.delete(&key(i)).unwrap();
+        }
+        t.commit().unwrap();
+        let stats = t.check().unwrap();
+        assert!(stats.depth >= 3, "{stats:?}");
+
+        // Chunks cover the range exactly once, in order.
+        let mut start = Bound::Unbounded;
+        let mut keys = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let chunk = t.range_chunk(as_slice(&start), Bound::Unbounded).unwrap();
+            assert!(
+                !chunk.entries.is_empty() || chunk.rest.is_none(),
+                "empty chunks are skipped"
+            );
+            assert!(
+                chunk.entries.len() * 24 < 2 * MIN_PAGE_SIZE as usize,
+                "about one leaf"
+            );
+            keys.extend(chunk.entries.into_iter().map(|(k, _)| k));
+            chunks += 1;
+            match chunk.rest {
+                Some(rest) => start = Bound::Included(rest),
+                None => break,
+            }
+        }
+        let expected: Vec<_> = (0..1000).chain(2200..3000).map(key).collect();
+        assert_eq!(keys, expected);
+        assert!(chunks > 20, "{chunks} chunks");
+
+        // Streaming is lazy: the first few entries read only a path or two.
+        let t = BeTree::open(MemStorage::from_vec(t.pager().storage().to_vec())).unwrap();
+        let first: Vec<_> = t
+            .iter(Bound::Excluded(&key(500)), Bound::Unbounded)
+            .take(3)
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(first[0].0, key(501));
+        assert!(
+            t.cache_stats().misses <= 2 * stats.depth as u64,
+            "{:?}",
+            t.cache_stats()
+        );
+
+        // Bounds that end inside a chunk, or before it starts.
+        let got: Vec<_> = t
+            .iter(Bound::Included(&key(990)), Bound::Excluded(&key(2205)))
+            .map(|e| e.unwrap().0)
+            .collect();
+        let want: Vec<_> = (990..1000).chain(2200..2205).map(key).collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            t.iter(Bound::Excluded(&key(7)), Bound::Excluded(&key(7)))
+                .count(),
+            0
+        );
+        assert_eq!(
+            t.iter(Bound::Included(&key(9)), Bound::Included(&key(8)))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn deletes_merge_underfull_nodes() {
+        let mut t = tree();
+        for i in 0..20_000u32 {
+            // Every 50th value is large, so merges move overflow references.
+            let v = if i % 50 == 0 {
+                big(i as u8, 2000)
+            } else {
+                vec![7; 30]
+            };
+            t.put(&key(i), &v).unwrap();
+        }
+        t.commit().unwrap();
+        let full = assert_no_leaks(&t);
+        for i in 0..20_000u32 {
+            if i % 20 != 0 {
+                t.delete(&key(i)).unwrap();
+            }
+        }
+        t.commit().unwrap();
+        let after = assert_no_leaks(&t);
+        assert_eq!(after.underfull_nodes, 0, "{after:?}");
+        let nodes = |s: &TreeStats| s.pages - s.overflow_pages - s.unit_pages;
+        assert!(nodes(&after) * 3 < nodes(&full), "{full:?} -> {after:?}");
+        // 200 large values are kept; deleted ones whose deletes still wait
+        // in buffers keep theirs until the deletes reach them.
+        assert!(after.overflow_values >= 200, "{after:?}");
+        let t = BeTree::open(MemStorage::from_vec(t.pager().storage().to_vec())).unwrap();
+        let all = t.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert_eq!(all.len(), 1000);
+        for (i, (k, v)) in (0..20_000u32).step_by(20).zip(&all) {
+            assert_eq!(*k, key(i));
+            let want = if i % 50 == 0 {
+                big(i as u8, 2000)
+            } else {
+                vec![7; 30]
+            };
+            assert_eq!(*v, want, "key {i}");
+        }
+    }
+
+    #[test]
+    fn shrinking_from_either_end_frees_the_emptied_leaves() {
+        for from_the_right in [false, true] {
+            let mut t = tree();
+            for i in 0..5000u32 {
+                t.put(&key(i), &[1; 40]).unwrap();
+            }
+            t.commit().unwrap();
+            let full = t.check().unwrap();
+            // The last child merges with its previous sibling, the others
+            // with the next one.
+            let order: Vec<u32> = if from_the_right {
+                (10..5000).rev().collect()
+            } else {
+                (0..4990).collect()
+            };
+            for i in order {
+                t.delete(&key(i)).unwrap();
+                // Enough writes elsewhere to keep flushing deletes down.
+                t.put(b"zz/churn", &[i as u8; 40]).unwrap();
+            }
+            t.commit().unwrap();
+            let stats = assert_no_leaks(&t);
+            assert_eq!(stats.underfull_nodes, 0, "{stats:?}");
+            // Deletes still waiting in buffers take some room, but the
+            // emptied leaves are gone.
+            assert!(stats.pages * 5 < full.pages, "{full:?} -> {stats:?}");
+            assert_eq!(
+                t.range(Bound::Unbounded, Bound::Unbounded).unwrap().len(),
+                11
+            );
+        }
+    }
+
+    #[test]
+    fn snapshots_keep_their_view_through_changes_and_commits() {
+        let mut t = tree();
+        for i in 0..3000u32 {
+            let v = if i % 100 == 0 {
+                big(1, 5000)
+            } else {
+                vec![1; 30]
+            };
+            t.put(&key(i), &v).unwrap();
+        }
+        t.commit().unwrap();
+        for i in 0..100u32 {
+            t.put(&key(i), &[9; 30]).unwrap(); // uncommitted, in memory
+        }
+        let snap = t.snapshot();
+        let expected = t.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert_eq!(t.open_snapshots(), 1);
+
+        // Rewrite and delete everything, committing several times, so every
+        // page the snapshot uses is freed and the file churns.
+        for round in 0..4u8 {
+            for i in 0..3000u32 {
+                if (i + round as u32).is_multiple_of(3) {
+                    t.delete(&key(i)).unwrap();
+                } else {
+                    t.put(&key(i), &big(round, 40 + (i % 7) as usize * 1000))
+                        .unwrap();
+                }
+            }
+            t.commit().unwrap();
+            assert_no_leaks(&t);
+            assert!(t.pager().free_page_count() > 0);
+        }
+        assert_eq!(
+            snap.range(Bound::Unbounded, Bound::Unbounded).unwrap(),
+            expected
+        );
+        assert_eq!(snap.get(&key(0)).unwrap(), Some(vec![9; 30]));
+        assert_eq!(snap.get(&key(200)).unwrap(), Some(big(1, 5000)));
+
+        // Once the snapshot is gone, the next commit reclaims its pages.
+        let limbo = |t: &BeTree<MemStorage>| {
+            (1..t.pager().page_count())
+                .filter(|&id| t.pager().in_limbo(id))
+                .count()
+        };
+        assert!(limbo(&t) > 0);
+        drop(snap);
+        assert_eq!(t.open_snapshots(), 0);
+        t.put(b"x", b"y").unwrap();
+        t.commit().unwrap();
+        assert_eq!(limbo(&t), 0);
+        let stats = assert_no_leaks(&t);
+        let reopened = BeTree::open(MemStorage::from_vec(t.pager().storage().to_vec())).unwrap();
+        assert_eq!(reopened.check().unwrap().pages, stats.pages);
+    }
+
+    #[test]
+    fn snapshots_read_from_other_threads_while_the_tree_commits() {
+        let mut t = tree();
+        for i in 0..2000u32 {
+            t.put(&key(i), &0u32.to_le_bytes()).unwrap();
+        }
+        t.commit().unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<(TreeSnapshot<MemStorage>, u32)>();
+            let reader = scope.spawn(move || {
+                let mut checked = 0;
+                for (snap, round) in rx {
+                    // Every value in a snapshot is from the same round.
+                    for entry in snap.iter(Bound::Unbounded, Bound::Unbounded) {
+                        let (_, v) = entry.unwrap();
+                        assert_eq!(u32::from_le_bytes(v[..4].try_into().unwrap()), round);
+                    }
+                    assert_eq!(
+                        snap.get(&key(1999)).unwrap().unwrap()[..4],
+                        round.to_le_bytes()
+                    );
+                    checked += 1;
+                }
+                checked
+            });
+            for round in 1..=40u32 {
+                for i in 0..2000u32 {
+                    let mut v = round.to_le_bytes().to_vec();
+                    v.resize(if i % 97 == 0 { 3000 } else { 20 }, 0);
+                    t.put(&key(i), &v).unwrap();
+                }
+                tx.send((t.snapshot(), round)).unwrap();
+                if round % 3 == 0 {
+                    t.commit().unwrap();
+                }
+            }
+            drop(tx);
+            assert_eq!(reader.join().unwrap(), 40);
+        });
+        t.commit().unwrap();
+        assert_no_leaks(&t);
     }
 }

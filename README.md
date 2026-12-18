@@ -12,8 +12,8 @@ orders/7/customer      → @users/42   (a link, not a copy)
 
 **Status:** early. The storage engine works: a crash-safe Bε-tree in one
 file, a page cache, and a write-ahead log with atomic, durable transactions
-and group commit, with MVCC: snapshot reads and optimistic concurrent
-writers. Next comes the path model on top (objects, links, indexes).
+and group commit, with MVCC: snapshot reads that never wait for writers,
+and optimistic concurrent writers. Next comes the path model on top (objects, links, indexes).
 See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and
 [docs/ROADMAP.md](docs/ROADMAP.md) for the plan.
 

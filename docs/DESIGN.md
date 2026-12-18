@@ -105,7 +105,8 @@ indexable and partly updatable:
   Timestamp), and then ISO 8601 text is parsed into it on write (M2).
 
 Storing a whole document as one opaque value (CBOR) is possible later, for
-documents that are never queried inside. It needs overflow pages first.
+documents that are never queried inside. Overflow pages already make room
+for it.
 
 ### Geo
 
@@ -145,16 +146,53 @@ own has no snapshot to look its target up in.
   - Pivots may use at most half of an internal node's page, and the buffer
     gets the rest. A node flushes only when it outgrows its page, and it
     sends everything bound for its busiest child in one batch.
+  - A flushed child left under 1/4 page (a leaf) or with pivots under 1/8
+    page (an internal node) merges with a sibling. Splits never leave halves
+    that small, so merges and splits do not chase each other. Deletes still
+    waiting in buffers keep their leaves full until they are flushed down.
   - The newest message for a key is always the highest one in the tree, so a
     point read stops at the first message it meets.
-  - Nodes changed in a transaction are kept in memory and written once at
-    commit, copy-on-write, so the pending-page rule makes the tree crash safe.
+  - **The tree is persistent** (immutable nodes): a change copies the path
+    from the root to the node it changes and shares everything else. Changed
+    nodes stay in memory, shared through `Arc`, and get page ids only when a
+    commit writes them, bottom-up. A snapshot of the tree is just a root, so
+    readers keep reading an old root while a writer builds the next one.
+    Written pages are copy-on-write too, so the pending-page rule makes the
+    tree crash safe.
+  - A commit copies a node only if its contents change and a snapshot still
+    shares it: internal nodes (their children become page ids) and nodes
+    holding large values not yet written. Leaves of small values are written
+    as they are.
+  - **Large values** (an entry over 1/4 page) are stored outside the tree,
+    and the node keeps a 36-byte reference, so messages stay small as they
+    are flushed down. A value fills whole overflow pages, chained, and its
+    **tail** (the rest, or all of a value under a page) goes into 512-byte
+    units of shared unit pages, in one or two runs. They are freed when a
+    newer message or a delete supersedes the entry. Values may be up to
+    256 MiB.
+  - **Units** (`src/storage/format.rs`) are written in place, but only into
+    units the last commit does not use, and they are 512-byte aligned, so a
+    write never shares a disk sector with live data. That is the assumption
+    the two header slots already make. Freed units follow the pending and
+    limbo rules of pages. Which units are live is kept in a copy-on-write
+    table (a bitmask per page) that the header points to, and the tail's
+    checksum is kept in its reference. With 4 KB pages, values of 1.1 KB
+    take 1.46 times their size (3.75 before units), 2 KB values 1.06 times
+    (2.06), and random sizes of 0.3 to 4 KB under overwrites hold steady at
+    1.75 times (2.43).
 - **Write path** (`src/storage/log.rs`, `src/storage/store.rs`):
   - A commit appends one record with its changes to the log (`app.pdb-log`),
     adds them to the in-memory version overlay (see MVCC), and syncs per the
     durability setting:
     `Full` (sync before `commit` returns), `Batched(interval)`, or `NoSync`.
     Concurrent commits share syncs (group commit).
+  - Under `Batched`, commits never wait for a sync. A background thread per
+    store syncs the log at most one interval after each commit, even if no
+    further commit arrives, and dropping the store syncs what is due. A
+    failed background sync poisons the store. The thread shares the log, so
+    `Store::open` needs a `'static` log storage (owned, or in an `Arc`).
+    Where threads are unavailable (WebAssembly in browsers), a commit syncs
+    instead once the last sync is an interval old.
   - The tree's changed nodes stay in memory until a **checkpoint**, which
     writes them in one copy-on-write commit and records the last included
     transaction in the header. It runs when the log reaches a size threshold,
@@ -169,12 +207,19 @@ own has no snapshot to look its target up in.
     stale bytes from earlier generations or torn batches are never replayed.
   - The pager header stores a random database id, which the log also
     records, so a log from another database is refused.
+- **Range reads stream** in chunks: one leaf's key range at a time from the
+  tree, merged with at most 256 keys from the version overlay. A chunk
+  takes the locks briefly and the next one seeks from where it ended, so an
+  open iterator never blocks commits, folds or checkpoints, and still sees
+  exactly its snapshot.
 - **Read path:** pages are read through a pluggable storage layer
   (`src/storage/vfs.rs`) into a cache of decoded nodes with CLOCK eviction
   (`src/storage/cache.rs`). Prefix-compressed path keys are still planned.
   Copy-on-write keeps the cache simple: a committed page never changes while
-  it is live, so cached nodes never need invalidating, only evicting when
-  their page is freed.
+  it is live, so cached nodes never need invalidating. A writer that changes
+  a node takes it out of the cache, so the node is moved instead of copied;
+  a snapshot that still needs it rereads the page. Pages are evicted again
+  when they are reclaimed (see free pages).
   The backend is a file on native targets, memory for tests and in-memory
   mode, and OPFS or memory in browsers. Memory-mapping is at most an optional
   optimization for unencrypted native files: it is not available in
@@ -189,10 +234,17 @@ own has no snapshot to look its target up in.
   the old header always points at intact data.
 - **Free pages:** a page freed by a transaction is still referenced by the
   last commit, so it becomes reusable only once the next commit is durable.
-  Snapshots never read old pages (they read the shared tree plus the version
-  overlay, see MVCC), so they need no extra rule here. The free
-  list is itself a copy-on-write chain of pages, which the header points
-  to.
+  - Snapshots of the tree may still read it, so it first waits in **limbo**,
+    tagged with an epoch. Each snapshot pins the epoch it was taken in, and
+    a page leaves limbo once every snapshot older than its tag is gone. A
+    commit records limbo pages as free on disk, since after a crash no
+    snapshot survives, but hands them out only after they leave limbo.
+  - The free list is itself a copy-on-write chain of pages, which the
+    header points to. A chain page may list nothing, when the only free page
+    became the chain's own page.
+  - A header whose checksum matches but whose contents are impossible is
+    reported as corruption, never skipped for an older commit: a torn write
+    cannot produce one, so skipping it would silently lose a commit.
 - **I/O failures are fatal to the handle.** After a failed `fsync`, the OS
   may already have dropped the dirty pages while reads still return them. So
   a failed write or sync poisons the handle, and the app must reopen the
@@ -220,9 +272,12 @@ own has no snapshot to look its target up in.
     in an in-memory **version overlay**: for each key, its versions tagged
     with their transaction number. A read checks the overlay for the newest
     version at or below its snapshot, and falls back to the tree.
-  - Versions older than every open snapshot are **folded** into the tree
-    after each commit. The overlay therefore stays small unless a snapshot
-    is held open.
+  - Versions older than every open snapshot are **folded** into the tree in
+    batches of 256 transactions, and fully at every checkpoint. A fold
+    applies its batch to the tree in one pass, sorted and keeping each key's
+    latest change, so each node on the way is rebuilt once per fold rather
+    than once per change. Recovery replays the log the same way. The overlay
+    therefore stays small unless a snapshot is held open.
   - The conflict check reads the newest version of each written key from the
     overlay. The transaction's own snapshot stays registered until the check
     is done, so the versions it must see cannot be folded away first.
@@ -232,10 +287,26 @@ own has no snapshot to look its target up in.
   - A checkpoint needs every transaction folded, so a snapshot held open
     postpones checkpoints and lets the log grow, as with SQLite's WAL.
     `Store::checkpoint` returns `false` when that happens.
-- **Readers do wait briefly** while a fold applies versions to the tree
-  (microseconds) and during a checkpoint (one sync of the database file),
-  because both change the tree in place. Immutable tree nodes would remove
-  that wait; it is on the roadmap.
+- **Readers never wait for the tree.** Folds and checkpoints build the new
+  tree beside the published one, under a lock only writers take, and then
+  publish it by swapping one `Arc`. A reader takes the published tree and
+  reads it with no lock held. Its only waits are short ones on in-memory
+  maps: the overlay while folded versions are removed, and the page cache.
+  - The published tree is swapped before the folded versions leave the
+    overlay, and reads check the overlay first, so a version is always found
+    in one place or the other.
+  - Readers never free a tree. A replaced tree goes to a retired list that
+    writers empty once no reader holds a tree. Otherwise a reader dropping
+    the last reference would pay to free every node the new tree no longer
+    shares (tens of milliseconds after a large fold), while its snapshot
+    held the next fold back, making that fold larger still.
+  - Measured with 2 reader threads and 1 writer (release build, in memory,
+    no syncs): reads take 2 µs at p99 and at most about 0.2 ms, down from
+    239 µs and 12.7 ms when readers locked the tree.
+  - The cost moved to writers: a fold copies the root and every node its
+    flushes touch, because the published tree shares them. Applying each
+    fold as one batch pays for that: single-threaded commits without syncs
+    run at about 240,000/s, as fast as when the tree changed in place.
 - **Serializable as an opt-in:** read sets (keys and scanned ranges) are also
   validated. This is the part that tracks reads.
 - **Integrity under snapshot isolation.** Snapshot isolation allows write
