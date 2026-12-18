@@ -1,4 +1,6 @@
-# pathdb
+# RingDB
+
+*One RingDB to rule them all*
 
 An embedded, single-file database in Rust that combines the flexibility of
 NoSQL with the integrity of SQL. It has no tables and no query language:

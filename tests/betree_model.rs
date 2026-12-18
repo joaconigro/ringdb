@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use pathdb::storage::betree::{BeTree, DEFAULT_CACHE_PAGES};
-use pathdb::storage::format::MIN_PAGE_SIZE;
-use pathdb::storage::vfs::MemStorage;
+use ringdb::storage::betree::{BeTree, DEFAULT_CACHE_PAGES};
+use ringdb::storage::format::MIN_PAGE_SIZE;
+use ringdb::storage::vfs::MemStorage;
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]

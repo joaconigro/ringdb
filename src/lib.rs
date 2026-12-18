@@ -1,4 +1,4 @@
-//! pathdb: an embedded, single-file database where everything is a path.
+//! RingDB: an embedded, single-file database where everything is a path.
 //!
 //! See `docs/DESIGN.md` for the architecture.
 

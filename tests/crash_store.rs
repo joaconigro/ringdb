@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use pathdb::storage::faulty::{CrashMode, FaultyStorage};
-use pathdb::storage::format::MIN_PAGE_SIZE;
-use pathdb::storage::store::{Durability, Options, Store};
+use ringdb::storage::faulty::{CrashMode, FaultyStorage};
+use ringdb::storage::format::MIN_PAGE_SIZE;
+use ringdb::storage::store::{Durability, Options, Store};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 

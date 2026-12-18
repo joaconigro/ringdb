@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use pathdb::storage::betree::BeTree;
-use pathdb::storage::faulty::{CrashMode, FaultyStorage};
-use pathdb::storage::format::MIN_PAGE_SIZE;
+use ringdb::storage::betree::BeTree;
+use ringdb::storage::faulty::{CrashMode, FaultyStorage};
+use ringdb::storage::format::MIN_PAGE_SIZE;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -24,7 +24,7 @@ fn mix(mut z: u64) -> u64 {
 }
 
 /// Applies the changes of commit `c` to the tree and the model.
-fn changes(c: usize, t: &mut BeTree<&FaultyStorage>, model: &mut Model) -> pathdb::Result<()> {
+fn changes(c: usize, t: &mut BeTree<&FaultyStorage>, model: &mut Model) -> ringdb::Result<()> {
     if c == COMMITS {
         // The last commit deletes most keys, so nodes merge.
         let keys: Vec<_> = model.keys().cloned().collect();

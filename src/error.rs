@@ -1,6 +1,6 @@
 use std::{fmt, io};
 
-/// Errors returned by pathdb.
+/// Errors returned by RingDB.
 ///
 /// Not `Clone`/`Eq`: it wraps [`io::Error`], which is neither.
 #[derive(Debug)]
@@ -16,7 +16,7 @@ pub enum Error {
     Io(io::Error),
     /// The database file is already open (locked) by another handle or process.
     Locked,
-    /// The file is not a pathdb database (no valid header was found).
+    /// The file is not a RingDB database (no valid header was found).
     NotADatabase,
     /// The file was written by a format version this build cannot read.
     UnsupportedVersion(u32),
@@ -40,7 +40,7 @@ impl fmt::Display for Error {
             Error::InvalidValue => write!(f, "invalid encoded value"),
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Locked => write!(f, "database is locked by another handle"),
-            Error::NotADatabase => write!(f, "file is not a pathdb database"),
+            Error::NotADatabase => write!(f, "file is not a RingDB database"),
             Error::UnsupportedVersion(v) => write!(f, "unsupported file format version {v}"),
             Error::Corrupt(what) => write!(f, "database is corrupt: {what}"),
             Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),

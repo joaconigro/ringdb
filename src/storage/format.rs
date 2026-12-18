@@ -76,7 +76,7 @@ use crate::storage::vfs::Storage;
 /// Identifies a page. Page 0 is the header page, so 0 doubles as "none".
 pub type PageId = u64;
 
-pub const MAGIC: [u8; 8] = *b"pathdb\0\x1a";
+pub const MAGIC: [u8; 8] = *b"ringdb\0\x1a";
 pub const FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 pub const MIN_PAGE_SIZE: u32 = 1024;

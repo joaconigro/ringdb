@@ -705,7 +705,7 @@ impl SyncTimer {
             wake: Condvar::new(),
         });
         let thread = std::thread::Builder::new()
-            .name("pathdb-log-sync".into())
+            .name("ringdb-log-sync".into())
             .spawn({
                 let shared = shared.clone();
                 move || shared.run(&log)
@@ -1574,7 +1574,7 @@ mod tests {
 
     #[test]
     fn open_path_uses_two_files() {
-        let dir = std::env::temp_dir().join(format!("pathdb-store-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ringdb-store-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.pdb");
         {

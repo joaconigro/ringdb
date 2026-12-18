@@ -1,6 +1,6 @@
 //! Property tests for the order-preserving key encoding (roadmap M0).
 
-use pathdb::{Path, Segment, Value};
+use ringdb::{Path, Segment, Value};
 use proptest::prelude::*;
 
 /// Typed segments. Strings come mostly from a tiny alphabet, so shared

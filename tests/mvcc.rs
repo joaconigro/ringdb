@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use pathdb::Error;
-use pathdb::storage::format::MIN_PAGE_SIZE;
-use pathdb::storage::store::{Durability, Options, ReadTx, Store, WriteTx};
-use pathdb::storage::vfs::MemStorage;
+use ringdb::Error;
+use ringdb::storage::format::MIN_PAGE_SIZE;
+use ringdb::storage::store::{Durability, Options, ReadTx, Store, WriteTx};
+use ringdb::storage::vfs::MemStorage;
 use proptest::prelude::*;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;

@@ -1,4 +1,4 @@
-# pathdb: design
+# RingDB: design
 
 An embedded, single-file database that combines NoSQL flexibility with
 relational integrity. Written in Rust. Portable like SQLite, with no server

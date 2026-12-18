@@ -5,9 +5,9 @@
 //! land on a commit that is complete and no older than the last one that was
 //! acknowledged.
 
-use pathdb::Error;
-use pathdb::storage::faulty::{CrashMode, FaultyStorage};
-use pathdb::storage::format::{MIN_PAGE_SIZE, Pager};
+use ringdb::Error;
+use ringdb::storage::faulty::{CrashMode, FaultyStorage};
+use ringdb::storage::format::{MIN_PAGE_SIZE, Pager};
 
 const COMMITS: u64 = 5;
 const SEEDS: u64 = 24;
@@ -153,7 +153,7 @@ fn churn(p: &mut Pager<FaultyStorage>) -> (Vec<Vec<u64>>, u64) {
     for n in 1..=CHURN_COMMITS {
         let generation: Vec<u64> = (0..WIDE).map(|_| p.allocate()).collect();
         gens.push(generation.clone());
-        let step = || -> pathdb::Result<()> {
+        let step = || -> ringdb::Result<()> {
             for &id in &generation {
                 p.write_page(id, &payload(p, n))?;
             }
