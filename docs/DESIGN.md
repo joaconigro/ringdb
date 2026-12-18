@@ -1,0 +1,175 @@
+# pathdb: design
+
+An embedded, single-file database that combines NoSQL flexibility with
+relational integrity. Written in Rust. Portable like SQLite, with no server
+process, no SQL, and no tables or collections.
+
+## Goals
+
+- **Portable:** one database file (plus a log file while the database is open,
+  like SQLite's WAL), linked into the app as a library. C ABI for other
+  languages, and a WebAssembly build for browsers.
+- **Fast reads and writes:** reads close to indexed B-tree speed, and writes
+  close to LSM-tree speed.
+- **Concurrent:** readers never block, and writers that touch different paths
+  never block each other.
+- **Safe:** atomic transactions, crash recovery, a checksum on every page, and
+  optional encryption at rest.
+
+## Non-goals (for now)
+
+- SQL or any other text query language. The Rust API is the query language,
+  so there is nothing to parse at runtime and no injection risk.
+- A network server, replication or sharding.
+
+## Data model: everything is a path
+
+The database is one ordered tree of paths, like a filesystem crossed with JSON:
+
+```
+users/42/name          → "Ana"
+users/42/email         → "ana@mail.com"
+users/42/address/city  → "Salta"
+orders/7/total         → 1520.00
+orders/7/customer      → @users/42        (a link, not a copy)
+```
+
+`users/` is a naming habit, not a table. Data can live anywhere and nest to
+any depth.
+
+| Strength | How paths provide it |
+|---|---|
+| NoSQL flexibility | Write any value at any path. No schema, no setup. Nested data is just deeper paths. |
+| Relational integrity | Links are typed references between paths, so a join is just following a link. Constraints are declared on path patterns (for example `users/*/email` is unique and required). Transactions are atomic across any paths. |
+| Fast lookups | Indexes are declared on path patterns: `index("users/*/address/city")` turns "everyone in Salta" into a direct seek. |
+| Whole-object reads | Reading `users/42` is one range scan over the prefix `users/42/`. Keys are sorted, so an object's fields sit next to each other on disk. |
+
+### Paths and patterns
+
+- A path is a list of one or more non-empty segments joined by `/`.
+- `*` is reserved for patterns, where it matches exactly one segment.
+- Keys use an order-preserving encoding (see `src/path.rs`), so a path's
+  descendants form one contiguous key range (`Path::subtree_range` includes
+  the path itself, and `Path::descendants_range` excludes it).
+
+### Values
+
+Null, Bool, Int (i64), Float (f64), String, Bytes and Link (a reference to a
+path). Objects are not a stored value type: `put("users/42", obj!{...})`
+explodes into one key per leaf, and `get("users/42")` reassembles them. So
+`get` returns a node (a leaf value or an object tree), not a `Value`.
+
+Values are stored with a compact tagged encoding (`Value::encode`). That
+encoding is not order-preserving. Indexes need a second, sortable encoding of
+values, which comes in M2.
+
+## Target API
+
+```rust
+let db = Db::open("app.pdb")?;                          // one file, like SQLite
+db.index("users/*/email", Unique)?;
+
+let mut tx = db.write();
+tx.put("users/42", obj! { name: "Ana", email: "ana@mail.com", address: { city: "Salta" } })?;
+tx.put("orders/7", obj! { total: 1520.00, customer: link("users/42") })?;
+tx.commit()?;
+
+let r = db.read();                                      // lock-free snapshot
+let ana   = r.get("users/42")?;                         // Option<Node>: whole object
+let owner = r.follow("orders/7/customer")?;             // "join" = one hop
+let hit   = r.lookup("users/*/email", "ana@mail.com")?;
+```
+
+`follow` is a method on the reader, not on a value: a `Value::Link` on its
+own has no snapshot to look its target up in.
+
+## Storage: a Bε-tree in one file
+
+- **Bε-tree (B-epsilon tree):** shaped like a B-tree, so reads stay close to
+  indexed-read speed. Each internal node keeps a small buffer of pending writes
+  that are pushed down in batches, which brings writes close to LSM-tree speed.
+  Unlike an LSM-tree, it fits naturally in a single file.
+- **Write path:** an append-only log with group commit, which batches many
+  commits into one fsync. Durability is configurable: full sync, batched, or
+  in-memory only.
+- **Read path:** pages are read through a pluggable storage layer
+  (`src/storage/vfs.rs`) into a page cache, with prefix-compressed path keys.
+  The backend is a file on native targets, memory for tests and in-memory
+  mode, and OPFS or memory in browsers. Memory-mapping is at most an optional
+  optimization for unencrypted native files: it is not available in
+  WebAssembly, it cannot serve encrypted pages, and it turns I/O errors into
+  `SIGBUS`.
+- **File format** (`src/storage/format.rs`): page 0 holds two copies of a
+  versioned header, written in turn by sequence number, so a torn header
+  write always leaves the previous commit readable. All other pages are
+  fixed-size, with a CRC32 over the page id and the payload. Including the id
+  catches pages written to the wrong place, not just bit rot. A commit syncs
+  the data pages before it writes the header, and pages are copy-on-write, so
+  the old header always points at intact data.
+
+## Concurrency: MVCC
+
+- Every reader gets a consistent snapshot and never waits.
+- Writers use optimistic transactions, so two writers touching different
+  paths both succeed. This is a real advantage over SQLite, which allows only
+  one writer at a time. Commits are still ordered through the log, but the
+  slow work (building the write set) runs in parallel.
+- **Snapshot isolation by default:** at commit time a transaction is checked
+  only for write-write conflicts, meaning another transaction committed a
+  write to one of its keys after its snapshot was taken.
+- **Serializable as an opt-in:** read sets (keys and scanned ranges) are also
+  validated. This is the part that tracks reads.
+- **Integrity under snapshot isolation.** Snapshot isolation allows write
+  skew, which would break relational guarantees that span different paths.
+  For example, transaction A deletes `users/42` while transaction B writes a
+  link to it at `orders/8/customer`. Both commit, and the link dangles. The
+  rule: every integrity check must also *write* a key that a conflicting
+  transaction writes too, so the conflict shows up as a write-write conflict.
+  - A unique index entry is keyed by the indexed value, so two inserts of the
+    same email write the same key.
+  - A link writes a backlink entry under its target
+    (`users/42 ← orders/8/customer`). Deleting the target scans its
+    backlinks, so the delete and the new link conflict.
+  - A required field is checked and written within its own object's paths.
+
+## Security
+
+- At-rest encryption per page (AES-GCM, with a key supplied by the app).
+  The log must be encrypted too, or committed data leaks through it. Each
+  page needs room for a nonce and a tag (28 bytes). The tag then replaces the
+  CRC32, so encryption is a new format version, not a flag.
+- Page checksums to detect corruption.
+- File locking. Today, one exclusive lock per open database
+  (`FileStorage::open`). Later, shared readers across processes.
+- Rust's memory safety covers most of the remaining surface. Logic bugs are
+  found with fuzzing, property tests and deterministic simulation.
+
+## Prior art
+
+Path-style keys appear in FoundationDB and Firebase. redb and sled are embedded
+Rust key-value stores. As far as we know, this exact combination is new: a path
+model with links, constraints and indexes on path patterns, Bε-tree storage,
+multi-writer MVCC, and a single portable file.
+
+## Risks
+
+- SQLite is extremely well optimized. Beating it takes careful benchmarking,
+  not just good architecture.
+- Correctness is the long tail. Crash recovery and concurrent writes need
+  simulation and fuzz testing from day one.
+
+## Open questions
+
+- Should numeric segments sort numerically (`users/7` before `users/42`)?
+  Today, segments compare as raw bytes. Typed segments would fix this at the
+  cost of a slightly more complex encoding.
+- Page size (4 KiB vs 16 KiB) and the size of the Bε-tree node buffers.
+- How a link behaves when its target is deleted: reject the delete, cascade it,
+  or leave a dangling link. Whichever is chosen needs backlinks (see MVCC).
+- Can a path hold a value and also have children (`users/42 = 5` next to
+  `users/42/name`)? Forbidding it keeps `get` unambiguous, but every `put`
+  must then check its ancestors (point reads) and its subtree (one seek).
+- Does `put` of an object at `users/42` replace the whole subtree or merge
+  into it? Replace matches "the object is this value", and merge is cheaper.
+- How values of different types sort in an index (for example `Int(2)`
+  against `Float(1.5)`), and where NaN goes.

@@ -1,0 +1,60 @@
+use std::{fmt, io};
+
+/// Errors returned by pathdb.
+///
+/// Not `Clone`/`Eq`: it wraps [`io::Error`], which is neither.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// A path or pattern string is malformed.
+    InvalidPath { input: String, reason: &'static str },
+    /// An encoded key could not be decoded.
+    InvalidKey,
+    /// An encoded value could not be decoded.
+    InvalidValue,
+    /// An I/O error from the underlying storage.
+    Io(io::Error),
+    /// The database file is already open (locked) by another handle or process.
+    Locked,
+    /// The file is not a pathdb database (no valid header was found).
+    NotADatabase,
+    /// The file was written by a format version this build cannot read.
+    UnsupportedVersion(u32),
+    /// On-disk data failed validation, for example a checksum mismatch.
+    Corrupt(String),
+    /// An argument was out of range, such as an unsupported page size.
+    InvalidArgument(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidPath { input, reason } => write!(f, "invalid path {input:?}: {reason}"),
+            Error::InvalidKey => write!(f, "invalid encoded key"),
+            Error::InvalidValue => write!(f, "invalid encoded value"),
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Locked => write!(f, "database is locked by another handle"),
+            Error::NotADatabase => write!(f, "file is not a pathdb database"),
+            Error::UnsupportedVersion(v) => write!(f, "unsupported file format version {v}"),
+            Error::Corrupt(what) => write!(f, "database is corrupt: {what}"),
+            Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
