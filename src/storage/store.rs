@@ -366,7 +366,41 @@ impl<D: Storage, L: Storage> Store<D, L> {
             (None, Some(last)) => Some(Bound::Excluded(last)),
             (None, None) => None,
         };
-        Ok((merge(chunk.entries, overlay), rest))
+        Ok((merge(chunk.entries, overlay, false), rest))
+    }
+
+    /// The mirror of [`Store::chunk_at`]: the last part of the range, in
+    /// descending order, and where the rest of the range ends.
+    fn chunk_at_rev(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+    ) -> Result<StoreChunk> {
+        self.check_poisoned()?;
+        let (mut overlay, truncated) =
+            read(&self.versions).range_rev(start, end, snapshot, OVERLAY_CHUNK);
+        // A cut-short overlay slice only covers keys down to its last one.
+        let overlay_start = if truncated {
+            overlay.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        let tree_start = match &overlay_start {
+            Some(k) => Bound::Included(k.as_slice()),
+            None => start,
+        };
+        let chunk = self.view().range_chunk_rev(tree_start, end)?;
+        // The chunk covers keys down to whichever part ends first.
+        let rest = match (chunk.rest, overlay_start) {
+            (Some(lo), _) => {
+                overlay.retain(|(k, _)| *k >= lo);
+                Some(Bound::Excluded(lo))
+            }
+            (None, Some(last)) => Some(Bound::Excluded(last)),
+            (None, None) => None,
+        };
+        Ok((merge(chunk.entries, overlay, true), rest))
     }
 
     fn iter_at<'a>(
@@ -375,21 +409,29 @@ impl<D: Storage, L: Storage> Store<D, L> {
         end: Bound<&[u8]>,
         snapshot: u64,
         writes: &'a BTreeMap<Key, Option<Val>>,
+        rev: bool,
     ) -> Iter<'a, D, L> {
         let empty = crate::storage::is_empty_range(start, end);
+        // `BTreeMap::range` panics on empty bounds.
+        let own = if empty {
+            NO_WRITES.range::<[u8], _>(..)
+        } else {
+            writes.range::<[u8], _>((start, end))
+        };
+        let own: OwnWrites<'a> = if rev {
+            Box::new(own.rev())
+        } else {
+            Box::new(own)
+        };
+        let (moving, fixed) = if rev { (end, start) } else { (start, end) };
         Iter {
             store: self,
             snapshot,
             base: Vec::new().into_iter().peekable(),
-            next: (!empty).then(|| start.map(<[u8]>::to_vec)),
-            end: end.map(<[u8]>::to_vec),
-            own: if empty { &NO_WRITES } else { writes }
-                .range::<[u8], _>(if empty {
-                    (Bound::Unbounded, Bound::Unbounded)
-                } else {
-                    (start, end)
-                })
-                .peekable(),
+            next: (!empty).then(|| moving.map(<[u8]>::to_vec)),
+            fixed: fixed.map(<[u8]>::to_vec),
+            rev,
+            own: own.peekable(),
         }
     }
 
@@ -759,12 +801,18 @@ pub struct Iter<'a, D: Storage, L: Storage> {
     snapshot: u64,
     /// The current chunk.
     base: std::iter::Peekable<std::vec::IntoIter<(Key, Val)>>,
-    /// Where the next chunk starts; `None` once the range is exhausted.
+    /// The bound the next chunk moves from: the start going forward, the end
+    /// in reverse. `None` once the range is exhausted.
     next: Option<Bound<Key>>,
-    end: Bound<Key>,
-    /// The write transaction's own changes within the range.
-    own: std::iter::Peekable<std::collections::btree_map::Range<'a, Key, Option<Val>>>,
+    /// The other bound, which stays put.
+    fixed: Bound<Key>,
+    rev: bool,
+    /// The write transaction's own changes within the range, in the
+    /// iterator's order.
+    own: std::iter::Peekable<OwnWrites<'a>>,
 }
+
+type OwnWrites<'a> = Box<dyn Iterator<Item = (&'a Key, &'a Option<Val>)> + 'a>;
 
 impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
@@ -773,19 +821,26 @@ impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
         use std::cmp::Ordering::{Equal, Greater, Less};
         loop {
             if self.base.peek().is_none()
-                && let Some(start) = self.next.take()
+                && let Some(from) = self.next.take()
             {
-                match self
-                    .store
-                    .chunk_at(as_slice(&start), as_slice(&self.end), self.snapshot)
-                {
+                let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
+                let chunk = if self.rev {
+                    self.store.chunk_at_rev(fixed, moving, self.snapshot)
+                } else {
+                    self.store.chunk_at(moving, fixed, self.snapshot)
+                };
+                let chunk = chunk.and_then(|(entries, rest)| {
+                    crate::storage::betree::no_stall(&rest, &from)?;
+                    Ok((entries, rest))
+                });
+                match chunk {
                     Ok((entries, rest)) => {
                         self.base = entries.into_iter().peekable();
                         self.next = rest;
                         continue;
                     }
                     Err(e) => {
-                        self.own = NO_WRITES.range::<[u8], _>(..).peekable();
+                        self.own = (Box::new(std::iter::empty()) as OwnWrites<'_>).peekable();
                         return Some(Err(e));
                     }
                 }
@@ -795,6 +850,7 @@ impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
                 (None, None) => return None,
                 (Some(_), None) => Less,
                 (None, Some(_)) => Greater,
+                (Some((b, _)), Some((o, _))) if self.rev => (*o).cmp(b),
                 (Some((b, _)), Some((o, _))) => b.cmp(*o),
             };
             match order {
@@ -812,11 +868,12 @@ impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
 }
 
 /// Applies sorted overlay entries (`None` deletes) over sorted base entries.
-fn merge(base: Vec<(Key, Val)>, overlay: Vec<(Key, Option<Val>)>) -> Vec<(Key, Val)> {
+/// Both are in ascending order, or both descending if `desc`.
+fn merge(base: Vec<(Key, Val)>, overlay: Vec<(Key, Option<Val>)>, desc: bool) -> Vec<(Key, Val)> {
     let mut out = Vec::with_capacity(base.len() + overlay.len());
     let mut base = base.into_iter().peekable();
     for (key, value) in overlay {
-        while let Some(entry) = base.next_if(|(k, _)| *k < key) {
+        while let Some(entry) = base.next_if(|(k, _)| if desc { *k > key } else { *k < key }) {
             out.push(entry);
         }
         base.next_if(|(k, _)| *k == key);
@@ -851,7 +908,14 @@ impl<D: Storage, L: Storage> ReadTx<'_, D, L> {
 
     /// Streams the `(key, value)` pairs within the bounds, in key order.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
-        self.store.iter_at(start, end, self.snapshot, &NO_WRITES)
+        self.store
+            .iter_at(start, end, self.snapshot, &NO_WRITES, false)
+    }
+
+    /// Streams the `(key, value)` pairs within the bounds, last key first.
+    pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
+        self.store
+            .iter_at(start, end, self.snapshot, &NO_WRITES, true)
     }
 }
 
@@ -912,7 +976,13 @@ impl<D: Storage, L: Storage> WriteTx<'_, D, L> {
     /// transaction, so it cannot change while the iterator is open.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
         self.store
-            .iter_at(start, end, self.snapshot(), &self.writes)
+            .iter_at(start, end, self.snapshot(), &self.writes, false)
+    }
+
+    /// Streams the same pairs as [`WriteTx::iter`], last key first.
+    pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
+        self.store
+            .iter_at(start, end, self.snapshot(), &self.writes, true)
     }
 
     /// Commits atomically and returns the transaction's number. Fails with
@@ -1296,6 +1366,8 @@ mod tests {
         let expected: Vec<_> = (0..2000).map(k).collect();
 
         let mut it = reader.iter(Bound::Unbounded, Bound::Unbounded);
+        let mut rev = reader.iter_rev(Bound::Unbounded, Bound::Unbounded);
+        let mut seen_rev: Vec<_> = rev.by_ref().take(700).map(|e| e.unwrap().0).collect();
         let mut seen = Vec::new();
         for (n, item) in it.by_ref().enumerate() {
             let (key, value) = item.unwrap();
@@ -1335,6 +1407,13 @@ mod tests {
             seen.push(key);
         }
         assert_eq!(seen, expected);
+        for item in rev {
+            let (key, value) = item.unwrap();
+            assert_ne!(value, b"new".to_vec());
+            seen_rev.push(key);
+        }
+        seen_rev.reverse();
+        assert_eq!(seen_rev, expected);
         drop(reader);
         assert!(s.checkpoint().unwrap());
         let after = s.read().unwrap();
@@ -1381,6 +1460,18 @@ mod tests {
             .unwrap();
         assert_eq!(got.len(), 600);
         assert_eq!(got[0].0, k(301));
+        let got: Vec<_> = reader
+            .iter_rev(Bound::Unbounded, Bound::Unbounded)
+            .collect::<Result<_>>()
+            .unwrap();
+        let want: Vec<_> = expected.clone().into_iter().rev().collect();
+        assert_eq!(got, want);
+        let got: Vec<_> = reader
+            .iter_rev(Bound::Excluded(&k(300)), Bound::Included(&k(900)))
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(got.len(), 600);
+        assert_eq!((&got[0].0, &got[599].0), (&k(900), &k(301)));
         drop((pin, reader));
     }
 
@@ -1424,6 +1515,17 @@ mod tests {
             .collect();
         assert_eq!(got.first(), want.first());
         assert_eq!(got, want);
+        let got: Vec<_> = tx
+            .iter_rev(Bound::Unbounded, Bound::Unbounded)
+            .collect::<Result<_>>()
+            .unwrap();
+        let all: Vec<_> = expected.clone().into_iter().rev().collect();
+        assert_eq!(got, all);
+        let got: Vec<_> = tx
+            .iter_rev(Bound::Excluded(&lo), Bound::Included(&hi))
+            .map(|e| e.unwrap().0)
+            .collect();
+        assert_eq!(got, want.iter().rev().cloned().collect::<Vec<_>>());
         // Bounds that BTreeMap::range would panic on.
         assert!(
             tx.range(Bound::Excluded(&lo), Bound::Excluded(&lo))
@@ -1434,6 +1536,16 @@ mod tests {
             tx.range(Bound::Included(&hi), Bound::Excluded(&lo))
                 .unwrap()
                 .is_empty()
+        );
+        assert_eq!(
+            tx.iter_rev(Bound::Excluded(&lo), Bound::Excluded(&lo))
+                .count(),
+            0
+        );
+        assert_eq!(
+            tx.iter_rev(Bound::Included(&hi), Bound::Excluded(&lo))
+                .count(),
+            0
         );
     }
 

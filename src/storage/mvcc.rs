@@ -84,12 +84,39 @@ impl Versions {
         snapshot: u64,
         limit: usize,
     ) -> (Vec<(Key, Option<Val>)>, bool) {
+        self.range_dir(start, end, snapshot, limit, false)
+    }
+
+    /// Like [`Versions::range`], but in descending key order: a cut-short
+    /// result only covers keys from its last (smallest) one up.
+    pub fn range_rev(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+        limit: usize,
+    ) -> (Vec<(Key, Option<Val>)>, bool) {
+        self.range_dir(start, end, snapshot, limit, true)
+    }
+
+    fn range_dir(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+        limit: usize,
+        rev: bool,
+    ) -> (Vec<(Key, Option<Val>)>, bool) {
         if crate::storage::is_empty_range(start, end) {
             return (Vec::new(), false);
         }
-        let out: Vec<_> = self
-            .by_key
-            .range::<[u8], _>((start, end))
+        let keys = self.by_key.range::<[u8], _>((start, end));
+        let keys: Box<dyn Iterator<Item = _>> = if rev {
+            Box::new(keys.rev())
+        } else {
+            Box::new(keys)
+        };
+        let out: Vec<_> = keys
             .filter_map(|(k, versions)| {
                 let (_, v) = versions.iter().rev().find(|(t, _)| *t <= snapshot)?;
                 Some((k.clone(), v.clone()))

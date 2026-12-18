@@ -22,6 +22,9 @@ enum Op {
     /// random order and often repeating a key, so the latest must win.
     Batch(Vec<(u16, Option<usize>)>),
     Range(u16, u16),
+    /// A reverse range with bound kinds picked by the two selectors
+    /// (included, excluded, unbounded), stopped after `take` entries.
+    RangeRev(u16, u8, u16, u8, usize),
     Commit,
     Rollback,
     Reopen,
@@ -58,7 +61,9 @@ fn op() -> impl Strategy<Value = Op> {
             0..400,
         )
         .prop_map(Op::Batch),
-        5 => (k.clone(), k).prop_map(|(a, b)| Op::Range(a, b)),
+        5 => (k.clone(), k.clone()).prop_map(|(a, b)| Op::Range(a, b)),
+        4 => (k.clone(), 0..3u8, k, 0..3u8, prop_oneof![Just(usize::MAX), 0..40usize])
+            .prop_map(|(a, sa, b, sb, take)| Op::RangeRev(a, sa, b, sb, take)),
         4 => Just(Op::Commit),
         2 => Just(Op::Rollback),
         2 => Just(Op::Reopen),
@@ -73,6 +78,12 @@ fn assert_agrees(t: &BeTree<MemStorage>, model: &BTreeMap<Vec<u8>, Vec<u8>>) {
     let all = t.range(Bound::Unbounded, Bound::Unbounded).unwrap();
     let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     assert_eq!(all, expected, "full scan disagrees with the model");
+    let mut all_rev: Vec<_> = t
+        .iter_rev(Bound::Unbounded, Bound::Unbounded)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    all_rev.reverse();
+    assert_eq!(all_rev, expected, "reverse scan disagrees with the model");
     let p = t.pager();
     assert_eq!(
         p.page_count() as usize,
@@ -131,6 +142,38 @@ proptest! {
                         };
                     }
                 }
+                Op::RangeRev(a, sa, b, sb, take) => {
+                    let (a, b) = (key(a), key(b));
+                    let bound = |k: &Vec<u8>, sel: u8| match sel {
+                        0 => Bound::Included(k.clone()),
+                        1 => Bound::Excluded(k.clone()),
+                        _ => Bound::Unbounded,
+                    };
+                    let (s, e) = (bound(&a, sa), bound(&b, sb));
+                    let after = |k: &Vec<u8>| match &s {
+                        Bound::Included(s) => k >= s,
+                        Bound::Excluded(s) => k > s,
+                        Bound::Unbounded => true,
+                    };
+                    let before = |k: &Vec<u8>| match &e {
+                        Bound::Included(e) => k <= e,
+                        Bound::Excluded(e) => k < e,
+                        Bound::Unbounded => true,
+                    };
+                    let want: Vec<_> = model
+                        .iter()
+                        .rev()
+                        .filter(|(k, _)| after(k) && before(k))
+                        .take(take)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let got: Vec<_> = t
+                        .iter_rev(as_ref(&s), as_ref(&e))
+                        .take(take)
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    prop_assert_eq!(got, want);
+                }
                 Op::Range(a, b) => {
                     let (a, b) = (key(a), key(b));
                     let got = t.range(Bound::Included(&a), Bound::Excluded(&b)).unwrap();
@@ -173,4 +216,8 @@ proptest! {
         let t = BeTree::open(MemStorage::from_vec(t.pager().storage().to_vec())).unwrap();
         assert_agrees(&t, &model);
     }
+}
+
+fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    b.as_ref().map(|v| v.as_slice())
 }

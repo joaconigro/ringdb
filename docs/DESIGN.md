@@ -211,7 +211,12 @@ own has no snapshot to look its target up in.
   tree, merged with at most 256 keys from the version overlay. A chunk
   takes the locks briefly and the next one seeks from where it ended, so an
   open iterator never blocks commits, folds or checkpoints, and still sees
-  exactly its snapshot.
+  exactly its snapshot. Reverse iteration mirrors it: each chunk ends at
+  the lower pivot of the leaf that holds the end of the range, and the next
+  chunk ends just before it. Reading the last N keys of a range costs about
+  one root-to-leaf path, which "latest N" queries and descending indexes
+  rely on. An iterator that would resume from the bound it just read from
+  fails with `Corrupt` instead of repeating a chunk forever.
 - **Read path:** pages are read through a pluggable storage layer
   (`src/storage/vfs.rs`) into a cache of decoded nodes with CLOCK eviction
   (`src/storage/cache.rs`). Prefix-compressed path keys are still planned.

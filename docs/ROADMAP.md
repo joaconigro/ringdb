@@ -48,7 +48,10 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [x] Streaming range iterator: `iter` on the tree, `ReadTx` and `WriteTx`,
       in chunks of one leaf (and at most 256 overlay keys), holding no lock
       between chunks. About 5M entries/s for a full scan in memory.
-- [ ] Reverse iteration (needed for "last N" queries and descending indexes)
+- [x] Reverse iteration: `iter_rev` on the tree, snapshots, `ReadTx` and
+      `WriteTx`, in the same chunks as forward iteration, walking down from
+      the leaf that holds the end of the range. Same speed as forward:
+      about 6M entries/s for a full scan, 85k "seek and read 10"/s.
 - [x] Merge underfull nodes after deletes: a flushed child under 1/4 page
       (leaves) or 1/8 page of pivots (internal) merges with a sibling.
       Deleting 95% of 20,000 keys now leaves 301 pages instead of 1,184.

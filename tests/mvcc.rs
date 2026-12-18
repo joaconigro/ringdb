@@ -116,6 +116,12 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                                 .into_iter()
                                 .collect();
                             prop_assert_eq!(&all, &history[*t], "reader of {} ranges", t);
+                            let rev: Vec<_> = r
+                                .iter_rev(Bound::Unbounded, Bound::Unbounded)
+                                .collect::<Result<_, _>>()
+                                .unwrap();
+                            let want: Vec<_> = history[*t].clone().into_iter().rev().collect();
+                            prop_assert_eq!(rev, want, "reader of {} ranges in reverse", t);
                             for k in 0..24 {
                                 prop_assert_eq!(
                                     r.get(&key(k)).unwrap(),
@@ -164,6 +170,12 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                                 .unwrap()
                                 .into_iter()
                                 .collect();
+                        let rev: Vec<_> =
+                            w.tx.iter_rev(Bound::Unbounded, Bound::Unbounded)
+                                .collect::<Result<_, _>>()
+                                .unwrap();
+                        let want: Vec<_> = expect.clone().into_iter().rev().collect();
+                        prop_assert_eq!(rev, want, "writer ranges over its own changes in reverse");
                         prop_assert_eq!(all, expect, "writer ranges over its own changes");
                     }
                     Op::Commit(i) if !writers.is_empty() => {
@@ -349,9 +361,14 @@ fn bank(durability: Durability, checkpoint_bytes: u64) {
                 while !done.load(Ordering::Acquire) {
                     let r = store.read().unwrap();
                     // One reader streams slowly, so commits, folds and
-                    // checkpoints happen between its chunks.
-                    let range: Vec<_> = r
-                        .iter(Bound::Unbounded, Bound::Unbounded)
+                    // checkpoints happen between its chunks. Another streams
+                    // in reverse.
+                    let it = if reader == 1 {
+                        r.iter_rev(Bound::Unbounded, Bound::Unbounded)
+                    } else {
+                        r.iter(Bound::Unbounded, Bound::Unbounded)
+                    };
+                    let range: Vec<_> = it
                         .enumerate()
                         .map(|(n, e)| {
                             if reader == 0 && n % 16 == 0 {

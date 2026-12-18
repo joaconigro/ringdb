@@ -39,7 +39,10 @@
 //! range each ([`BeTree::range_chunk`]): the chunk ends at the leaf's upper
 //! pivot, and the next chunk seeks from there. A chunk only visits one
 //! root-to-leaf path, and holds nothing between chunks, so a caller can
-//! release its locks in between.
+//! release its locks in between. Reverse ranges ([`BeTree::iter_rev`],
+//! [`BeTree::range_chunk_rev`]) mirror this: a chunk starts at the lower
+//! pivot of the leaf that holds the end of the range, and the next one ends
+//! just before it.
 //!
 //! # Copy-on-write, in memory and on disk
 //!
@@ -589,9 +592,10 @@ struct Piece {
 /// Part of a range: see [`BeTree::range_chunk`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Chunk {
-    /// Entries in key order.
+    /// Entries in key order, or in descending order for a reverse chunk.
     pub entries: Vec<(Vec<u8>, Vec<u8>)>,
     /// Where the rest of the range starts (inclusive), if it may hold more.
+    /// For a reverse chunk, where the rest ends (exclusive).
     pub rest: Option<Vec<u8>>,
 }
 
@@ -600,9 +604,12 @@ pub struct Iter<'a, S: Storage> {
     shared: &'a Shared<S>,
     root: &'a Option<Child>,
     buf: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
-    /// Where the next chunk starts; `None` once the range is exhausted.
+    /// The bound the next chunk moves from: the start going forward, the end
+    /// in reverse. `None` once the range is exhausted.
     next: Option<Bound<Vec<u8>>>,
-    end: Bound<Vec<u8>>,
+    /// The other bound, which stays put.
+    fixed: Bound<Vec<u8>>,
+    rev: bool,
 }
 
 impl<S: Storage> Iterator for Iter<'_, S> {
@@ -613,19 +620,42 @@ impl<S: Storage> Iterator for Iter<'_, S> {
             if let Some(entry) = self.buf.next() {
                 return Some(Ok(entry));
             }
-            let start = self.next.take()?;
-            match self
-                .shared
-                .range_chunk(self.root, as_slice(&start), as_slice(&self.end))
-            {
+            let from = self.next.take()?;
+            let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
+            let chunk = if self.rev {
+                self.shared.range_chunk_rev(self.root, fixed, moving)
+            } else {
+                self.shared.range_chunk(self.root, moving, fixed)
+            };
+            match chunk {
                 Ok(chunk) => {
                     self.buf = chunk.entries.into_iter();
-                    self.next = chunk.rest.map(Bound::Included);
+                    let edge = if self.rev {
+                        Bound::Excluded
+                    } else {
+                        Bound::Included
+                    };
+                    self.next = chunk.rest.map(edge);
+                    if let Err(e) = no_stall(&self.next, &from) {
+                        self.buf = Vec::new().into_iter();
+                        return Some(Err(e));
+                    }
                 }
                 Err(e) => return Some(Err(e)),
             }
         }
     }
+}
+
+/// Fails if a range iterator would resume from the bound it just read from,
+/// which would repeat the same chunk forever.
+pub(crate) fn no_stall(next: &Option<Bound<Vec<u8>>>, from: &Bound<Vec<u8>>) -> Result<()> {
+    if next.as_ref() == Some(from) {
+        return Err(Error::Corrupt(format!(
+            "range iteration made no progress past {from:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// Borrows an owned bound as a slice bound.
@@ -906,6 +936,87 @@ impl<S: Storage> Shared<S> {
         }
     }
 
+    /// The mirror of [`Shared::range_chunk`]: the last non-empty part of the
+    /// range, in descending key order. `rest` is where the rest of the range
+    /// ends (exclusive).
+    fn range_chunk_rev(
+        &self,
+        root: &Option<Child>,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Chunk> {
+        let Some(root) = root else {
+            return Ok(Chunk::default());
+        };
+        let mut end = end.map(<[u8]>::to_vec);
+        loop {
+            if crate::storage::is_empty_range(start, as_slice(&end)) {
+                return Ok(Chunk::default());
+            }
+            // Stop at the leaf's lower pivot, if the range goes below it.
+            let lo = self
+                .leaf_lower_bound(root, as_slice(&end))?
+                .filter(|lo| !ends_before(lo, start));
+            // The next chunk must end below this one, or a damaged tree
+            // could make an iterator loop forever.
+            if let Some(lo) = &lo {
+                let stuck = match &end {
+                    Bound::Included(e) => lo > e,
+                    Bound::Excluded(e) => lo >= e,
+                    Bound::Unbounded => false,
+                };
+                if stuck {
+                    return Err(Error::Corrupt(format!(
+                        "leaf bound {lo:?} does not fall below {end:?}"
+                    )));
+                }
+            }
+            let chunk_start = match &lo {
+                Some(lo) => Bound::Included(lo.as_slice()),
+                None => start,
+            };
+            let entries = self
+                .collect(root, chunk_start, as_slice(&end))?
+                .into_iter()
+                .rev()
+                .map(|(k, v)| Ok((k, self.resolve(&v)?)))
+                .collect::<Result<Vec<_>>>()?;
+            match lo {
+                Some(lo) if entries.is_empty() => end = Bound::Excluded(lo),
+                rest => return Ok(Chunk { entries, rest }),
+            }
+        }
+    }
+
+    /// The lower bound (inclusive) of the leaf that holds the last keys
+    /// before `end`, or `None` for the first leaf.
+    fn leaf_lower_bound(&self, root: &Child, end: Bound<&[u8]>) -> Result<Option<Key>> {
+        let mut lo = None;
+        let mut node = self.load(root)?;
+        loop {
+            let next = {
+                let Node::Internal {
+                    pivots, children, ..
+                } = &*node
+                else {
+                    return Ok(lo);
+                };
+                // Child i holds keys in [pivots[i-1], pivots[i]).
+                let i = match end {
+                    Bound::Included(e) => pivots.partition_point(|p| p.as_slice() <= e),
+                    // Keys below an excluded pivot end in the child before it.
+                    Bound::Excluded(e) => pivots.partition_point(|p| p.as_slice() < e),
+                    Bound::Unbounded => pivots.len(),
+                };
+                if i > 0 {
+                    lo = Some(pivots[i - 1].clone());
+                }
+                self.load(&children[i])?
+            };
+            node = next;
+        }
+    }
+
     fn collect(
         &self,
         child: &Child,
@@ -969,12 +1080,22 @@ impl<S: Storage> TreeSnapshot<S> {
 
     /// Streams the `(key, value)` pairs within the bounds, in key order.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
-        Iter::new(&self.shared, &self.root, start, end)
+        Iter::new(&self.shared, &self.root, start, end, false)
+    }
+
+    /// Streams the `(key, value)` pairs within the bounds, last key first.
+    pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
+        Iter::new(&self.shared, &self.root, start, end, true)
     }
 
     /// See [`BeTree::range_chunk`].
     pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
         self.shared.range_chunk(&self.root, start, end)
+    }
+
+    /// See [`BeTree::range_chunk_rev`].
+    pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
+        self.shared.range_chunk_rev(&self.root, start, end)
     }
 }
 
@@ -996,13 +1117,16 @@ impl<'a, S: Storage> Iter<'a, S> {
         root: &'a Option<Child>,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
+        rev: bool,
     ) -> Self {
+        let (moving, fixed) = if rev { (end, start) } else { (start, end) };
         Iter {
             shared,
             root,
             buf: Vec::new().into_iter(),
-            next: Some(start.map(<[u8]>::to_vec)),
-            end: end.map(<[u8]>::to_vec),
+            next: Some(moving.map(<[u8]>::to_vec)),
+            fixed: fixed.map(<[u8]>::to_vec),
+            rev,
         }
     }
 }
@@ -1179,7 +1303,14 @@ impl<S: Storage> BeTree<S> {
     /// Streams the `(key, value)` pairs with a key within the bounds, in key
     /// order, one leaf's worth at a time.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
-        Iter::new(&self.shared, &self.root, start, end)
+        Iter::new(&self.shared, &self.root, start, end, false)
+    }
+
+    /// Streams the same pairs as [`BeTree::iter`], last key first, one
+    /// leaf's worth at a time. Reading the last few keys of a range costs
+    /// about one path from the root.
+    pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
+        Iter::new(&self.shared, &self.root, start, end, true)
     }
 
     /// The first non-empty part of a range: the entries from `start` up to
@@ -1187,6 +1318,14 @@ impl<S: Storage> BeTree<S> {
     /// that part is empty. `rest` says where to continue.
     pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
         self.shared.range_chunk(&self.root, start, end)
+    }
+
+    /// The last non-empty part of a range, in descending order: the entries
+    /// from the lower bound of the leaf that holds the end of the range up
+    /// to `end`, or an earlier leaf if that part is empty. The rest of the
+    /// range ends just before `rest` (exclusive).
+    pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
+        self.shared.range_chunk_rev(&self.root, start, end)
     }
 
     // ---- writes ----
@@ -2571,6 +2710,115 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn ranges_stream_backwards_in_chunks_of_one_leaf() {
+        let mut t = tree();
+        for i in 0..3000u32 {
+            t.put(&key(i), &[1; 20]).unwrap();
+        }
+        // A deleted stretch, partly still as buffered deletes.
+        for i in 1000..2200u32 {
+            t.delete(&key(i)).unwrap();
+        }
+        t.commit().unwrap();
+        let stats = t.check().unwrap();
+        assert!(stats.depth >= 3, "{stats:?}");
+
+        // Chunks cover the range exactly once, last key first.
+        let mut end = Bound::Unbounded;
+        let mut keys = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let chunk = t.range_chunk_rev(Bound::Unbounded, as_slice(&end)).unwrap();
+            assert!(
+                !chunk.entries.is_empty() || chunk.rest.is_none(),
+                "empty chunks are skipped"
+            );
+            assert!(
+                chunk.entries.len() * 24 < 2 * MIN_PAGE_SIZE as usize,
+                "about one leaf"
+            );
+            keys.extend(chunk.entries.into_iter().map(|(k, _)| k));
+            chunks += 1;
+            match chunk.rest {
+                Some(rest) => end = Bound::Excluded(rest),
+                None => break,
+            }
+        }
+        let expected: Vec<_> = (0..1000).chain(2200..3000).rev().map(key).collect();
+        assert_eq!(keys, expected);
+        assert!(chunks > 20, "{chunks} chunks");
+
+        // Streaming is lazy: the last few entries read only a path or two.
+        let t = BeTree::open(MemStorage::from_vec(t.pager().storage().to_vec())).unwrap();
+        let last: Vec<_> = t
+            .iter_rev(Bound::Unbounded, Bound::Excluded(&key(2500)))
+            .take(3)
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(last[0].0, key(2499));
+        assert!(
+            t.cache_stats().misses <= 2 * stats.depth as u64,
+            "{:?}",
+            t.cache_stats()
+        );
+
+        // Bounds that end inside a chunk, or past the deleted stretch.
+        let got: Vec<_> = t
+            .iter_rev(Bound::Included(&key(990)), Bound::Excluded(&key(2205)))
+            .map(|e| e.unwrap().0)
+            .collect();
+        let want: Vec<_> = (990..1000).chain(2200..2205).rev().map(key).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn reverse_iteration_mirrors_forward_for_every_bound() {
+        let mut t = tree();
+        for i in (0..1200u32).step_by(2) {
+            t.put(&key(i), &[3; 20]).unwrap();
+        }
+        t.commit().unwrap();
+        // Uncommitted puts and deletes, some still buffered.
+        for i in (300..700u32).step_by(3) {
+            t.delete(&key(i)).unwrap();
+        }
+        for i in (901..1000u32).step_by(2) {
+            t.put(&key(i), &[4; 20]).unwrap();
+        }
+        assert!(t.check().unwrap().depth >= 2);
+        let snap = t.snapshot();
+        // Pivots, present keys, absent keys, and the ends of the key space.
+        let mut edges: Vec<Vec<u8>> = vec![vec![], vec![0xff; 8]];
+        edges.extend((0..1210u32).step_by(101).map(key));
+        edges.extend([0, 1, 299, 300, 301, 700, 901, 1198, 1199].map(key));
+        let bounds = |k: &Vec<u8>| {
+            [
+                Bound::Included(k.clone()),
+                Bound::Excluded(k.clone()),
+                Bound::Unbounded,
+            ]
+        };
+        let mut checked = 0;
+        for a in &edges {
+            for b in &edges {
+                for s in bounds(a) {
+                    for e in bounds(b) {
+                        let (s, e) = (as_slice(&s), as_slice(&e));
+                        let mut fwd: Vec<_> = t.iter(s, e).collect::<Result<_>>().unwrap();
+                        fwd.reverse();
+                        let rev: Vec<_> = t.iter_rev(s, e).collect::<Result<_>>().unwrap();
+                        assert_eq!(rev, fwd, "{s:?}..{e:?}");
+                        let rev: Vec<_> = snap.iter_rev(s, e).collect::<Result<_>>().unwrap();
+                        assert_eq!(rev, fwd, "snapshot {s:?}..{e:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 4000, "{checked}");
     }
 
     #[test]
