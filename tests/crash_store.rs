@@ -1,0 +1,204 @@
+//! Crash tests for the storage engine (tree + log). The database file and
+//! the log live on one simulated disk, so one crash hits both. Every
+//! recovery must land on a whole transaction:
+//!
+//! - under `Full` durability, the last acknowledged one or the one in flight;
+//! - under `NoSync`, any one from the last durable to the last attempted.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+use pathdb::storage::faulty::{CrashMode, FaultyStorage};
+use pathdb::storage::format::MIN_PAGE_SIZE;
+use pathdb::storage::store::{Durability, Options, Store};
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+const TXNS: u64 = 60;
+
+fn options(durability: Durability) -> Options {
+    Options {
+        durability,
+        // Small, so the workload checkpoints several times.
+        checkpoint_bytes: 1500,
+        page_size: MIN_PAGE_SIZE,
+        ..Options::default()
+    }
+}
+
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The changes of transaction `n`: one to six puts or deletes.
+fn changes(n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let r = mix(n);
+    (0..1 + r % 6)
+        .map(|i| {
+            let r = mix(n << 8 | i);
+            let key = format!("users/{}/field", r % 300).into_bytes();
+            let value = (!r.is_multiple_of(5)).then(|| vec![n as u8; (r >> 20) as usize % 50]);
+            (key, value)
+        })
+        .collect()
+}
+
+struct Run {
+    /// The model after each transaction (index 0: empty).
+    models: Vec<Model>,
+    /// The last transaction whose commit returned `Ok`.
+    acked: u64,
+    /// The last transaction attempted (acked, or acked + 1 if one failed).
+    attempted: u64,
+    /// The highest `durable_txn` the store reported.
+    durable: u64,
+}
+
+fn workload(db: &FaultyStorage, log: &FaultyStorage, durability: Durability) -> Run {
+    let mut run = Run {
+        models: vec![Model::new()],
+        acked: 0,
+        attempted: 0,
+        durable: 0,
+    };
+    let Ok(mut store) = Store::open(db, log, options(durability)) else {
+        return run; // crashed while creating the database
+    };
+    for n in 1..=TXNS {
+        let mut model = run.models[n as usize - 1].clone();
+        for (k, v) in changes(n) {
+            match &v {
+                Some(v) => model.insert(k, v.clone()),
+                None => model.remove(&k),
+            };
+        }
+        run.models.push(model);
+        run.attempted = n;
+        let Ok(mut tx) = store.write() else { break };
+        for (k, v) in changes(n) {
+            match v {
+                Some(v) => tx.put(&k, &v).unwrap(),
+                None => tx.delete(&k),
+            }
+        }
+        if tx.commit().is_err() {
+            break;
+        }
+        run.acked = n;
+        run.durable = run.durable.max(store.durable_txn());
+    }
+    run
+}
+
+fn check_recovery(
+    db_image: Vec<u8>,
+    log_image: Vec<u8>,
+    run: &Run,
+    durability: Durability,
+    what: &str,
+) {
+    let db = FaultyStorage::from_vec(db_image);
+    let log = db.on_same_disk_with(log_image);
+    let opts = options(durability);
+    let mut store = match Store::open(&db, &log, opts.clone()) {
+        Ok(store) => store,
+        // A crash while creating the database may leave no database at all.
+        Err(_) if run.acked == 0 && run.durable == 0 => return,
+        Err(e) => panic!("{what}: recovery failed: {e}"),
+    };
+    let k = store.last_txn();
+    let low = match durability {
+        Durability::Full => run.acked,
+        _ => run.durable,
+    };
+    assert!(
+        (low..=run.attempted).contains(&k),
+        "{what}: recovered transaction {k}, expected {low}..={}",
+        run.attempted
+    );
+    let all = store.range(Bound::Unbounded, Bound::Unbounded).unwrap();
+    let expected: Vec<_> = run.models[k as usize]
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert!(
+        all == expected,
+        "{what}: contents differ from transaction {k}"
+    );
+    let stats = store
+        .tree()
+        .check()
+        .unwrap_or_else(|e| panic!("{what}: invariants broken: {e}"));
+    let p = store.tree().pager();
+    assert_eq!(
+        p.page_count() as usize,
+        1 + stats.pages + p.free_page_count() + p.freelist_page_count(),
+        "{what}: pages leaked"
+    );
+
+    // The recovered store keeps working, and survives another reopen.
+    let mut tx = store.write().unwrap();
+    tx.put(b"after/recovery", b"ok").unwrap();
+    let txn = tx.commit().unwrap();
+    assert_eq!(txn, k + 1, "{what}: numbering continues");
+    store.sync().unwrap();
+    drop(store);
+    let store = Store::open(&db, &log, opts).unwrap();
+    assert_eq!(store.last_txn(), k + 1, "{what}");
+    assert_eq!(
+        store.get(b"after/recovery").unwrap(),
+        Some(b"ok".to_vec()),
+        "{what}"
+    );
+}
+
+fn sweep(durability: Durability) {
+    let total_ops = {
+        let db = FaultyStorage::new();
+        let log = db.on_same_disk();
+        let run = workload(&db, &log, durability);
+        assert_eq!(run.acked, TXNS);
+        db.ops()
+    };
+    for sector in [512, 64] {
+        for k in 0..=total_ops {
+            let db = FaultyStorage::new().with_sector_size(sector);
+            let log = db.on_same_disk();
+            db.crash_after(k);
+            let run = workload(&db, &log, durability);
+            let modes = [
+                (CrashMode::LoseUnsynced, CrashMode::LoseUnsynced),
+                (CrashMode::KeepUnsynced, CrashMode::KeepUnsynced),
+                (CrashMode::KeepUnsynced, CrashMode::LoseUnsynced),
+                (CrashMode::LoseUnsynced, CrashMode::KeepUnsynced),
+            ]
+            .into_iter()
+            .chain((0..6).map(|s| (CrashMode::Random(s), CrashMode::Random(s + 1000))));
+            for (db_mode, log_mode) in modes {
+                let what = format!(
+                    "{durability:?}, sector {sector}, crash after op {k}, db {db_mode:?}, log {log_mode:?}"
+                );
+                check_recovery(
+                    db.crash_image(db_mode),
+                    log.crash_image(log_mode),
+                    &run,
+                    durability,
+                    &what,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn full_durability_keeps_every_acknowledged_commit() {
+    sweep(Durability::Full);
+}
+
+#[test]
+fn no_sync_still_recovers_whole_transactions() {
+    sweep(Durability::NoSync);
+}

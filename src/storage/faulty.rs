@@ -18,9 +18,13 @@
 //! 1. Run the workload once without faults and read [`FaultyStorage::ops`].
 //! 2. For every `k` in `0..ops`, rerun it with [`FaultyStorage::crash_after`]`(k)`.
 //! 3. For each crash, check recovery from several crash images.
+//!
+//! Several files can live on one simulated disk ([`FaultyStorage::on_same_disk`]):
+//! they share the operation count and the crash, so one power loss hits a
+//! database file and its log at the same instant.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 use crate::storage::vfs::Storage;
@@ -52,21 +56,27 @@ struct State {
     durable: Vec<u8>,
     /// Mutations since the last successful sync, in order.
     pending: Vec<Pending>,
+    /// Number of upcoming syncs that fail without crashing.
+    failing_syncs: u32,
+    /// Granularity of torn writes, in bytes.
+    sector: usize,
+}
+
+/// The state every file on one simulated disk shares.
+#[derive(Debug, Default)]
+struct Clock {
     /// Mutating operations (write, resize, sync) attempted so far.
     ops: u64,
     /// The mutating operation index at which the simulated crash happens.
     crash_at: Option<u64>,
-    /// Number of upcoming syncs that fail without crashing.
-    failing_syncs: u32,
     crashed: bool,
-    /// Granularity of torn writes, in bytes.
-    sector: usize,
 }
 
 /// A [`Storage`] that can crash, fail syncs and tear writes on demand.
 #[derive(Debug)]
 pub struct FaultyStorage {
     state: Mutex<State>,
+    clock: Arc<Mutex<Clock>>,
 }
 
 impl Default for FaultyStorage {
@@ -141,22 +151,39 @@ impl FaultyStorage {
 
     /// A store whose durable contents are `data`, as after a reboot.
     pub fn from_vec(data: Vec<u8>) -> Self {
+        Self::with_clock(data, 512, Arc::default())
+    }
+
+    fn with_clock(data: Vec<u8>, sector: usize, clock: Arc<Mutex<Clock>>) -> Self {
         FaultyStorage {
             state: Mutex::new(State {
                 current: data.clone(),
                 durable: data,
                 pending: Vec::new(),
-                ops: 0,
-                crash_at: None,
                 failing_syncs: 0,
-                crashed: false,
-                sector: 512,
+                sector,
             }),
+            clock,
         }
+    }
+
+    /// Another, empty file on the same disk: it shares this one's operation
+    /// count, armed crash and sector size.
+    pub fn on_same_disk(&self) -> Self {
+        self.on_same_disk_with(Vec::new())
+    }
+
+    /// Like [`FaultyStorage::on_same_disk`], with durable contents `data`.
+    pub fn on_same_disk_with(&self, data: Vec<u8>) -> Self {
+        Self::with_clock(data, self.lock().sector, self.clock.clone())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("poisoned")
+    }
+
+    fn clock(&self) -> std::sync::MutexGuard<'_, Clock> {
+        self.clock.lock().expect("poisoned")
     }
 
     /// Sets the granularity at which writes can tear. Real disks usually
@@ -168,9 +195,10 @@ impl FaultyStorage {
         self
     }
 
-    /// Number of mutating operations (writes, resizes, syncs) attempted so far.
+    /// Number of mutating operations (writes, resizes, syncs) attempted so
+    /// far, on every file of this disk.
     pub fn ops(&self) -> u64 {
-        self.lock().ops
+        self.clock().ops
     }
 
     /// Arms a crash: the next `n` mutating operations succeed, and the one
@@ -178,13 +206,13 @@ impl FaultyStorage {
     /// If the crashing operation is a write, part of it may still reach the
     /// disk.
     pub fn crash_after(&self, n: u64) {
-        let mut s = self.lock();
-        s.crash_at = Some(s.ops + n);
+        let mut c = self.clock();
+        c.crash_at = Some(c.ops + n);
     }
 
     /// True once the simulated crash has happened.
     pub fn crashed(&self) -> bool {
-        self.lock().crashed
+        self.clock().crashed
     }
 
     /// Makes the next `n` syncs fail with an I/O error, without crashing.
@@ -213,14 +241,22 @@ impl FaultyStorage {
 
     /// Counts a mutating operation and returns an error if it is the one
     /// armed to crash, or if the crash already happened.
-    fn begin_op(s: &mut State) -> Result<()> {
-        if s.crashed {
+    fn begin_op(&self) -> Result<()> {
+        let mut c = self.clock();
+        if c.crashed {
             return Err(crashed_error());
         }
-        let op = s.ops;
-        s.ops += 1;
-        if s.crash_at == Some(op) {
-            s.crashed = true;
+        let op = c.ops;
+        c.ops += 1;
+        if c.crash_at == Some(op) {
+            c.crashed = true;
+            return Err(crashed_error());
+        }
+        Ok(())
+    }
+
+    fn check_alive(&self) -> Result<()> {
+        if self.crashed() {
             return Err(crashed_error());
         }
         Ok(())
@@ -229,10 +265,8 @@ impl FaultyStorage {
 
 impl Storage for FaultyStorage {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.check_alive()?;
         let s = self.lock();
-        if s.crashed {
-            return Err(crashed_error());
-        }
         let start = offset as usize;
         let src = s.current.get(start..start + buf.len()).ok_or_else(|| {
             Error::Io(io::Error::new(
@@ -245,11 +279,9 @@ impl Storage for FaultyStorage {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.check_alive()?;
         let mut s = self.lock();
-        if s.crashed {
-            return Err(crashed_error());
-        }
-        let result = Self::begin_op(&mut s);
+        let result = self.begin_op();
         // The write that crashes may still partly land, so record it as
         // pending either way. Reads can't see it after a crash anyway.
         s.pending.push(Pending::Write {
@@ -261,24 +293,21 @@ impl Storage for FaultyStorage {
     }
 
     fn size(&self) -> Result<u64> {
-        let s = self.lock();
-        if s.crashed {
-            return Err(crashed_error());
-        }
-        Ok(s.current.len() as u64)
+        self.check_alive()?;
+        Ok(self.lock().current.len() as u64)
     }
 
     fn set_size(&self, len: u64) -> Result<()> {
+        self.begin_op()?;
         let mut s = self.lock();
-        Self::begin_op(&mut s)?;
         s.pending.push(Pending::Resize(len));
         s.current.resize(len as usize, 0);
         Ok(())
     }
 
     fn sync(&self) -> Result<()> {
+        self.begin_op()?;
         let mut s = self.lock();
-        Self::begin_op(&mut s)?;
         let pending = std::mem::take(&mut s.pending);
         if s.failing_syncs > 0 {
             s.failing_syncs -= 1;
@@ -333,6 +362,27 @@ mod tests {
         // The crashing write may have landed; writes after the crash cannot.
         assert_eq!(s.crash_image(CrashMode::KeepUnsynced), b"ab");
         assert_eq!(s.crash_image(CrashMode::LoseUnsynced), b"");
+    }
+
+    #[test]
+    fn files_on_one_disk_share_the_crash() {
+        let db = FaultyStorage::new().with_sector_size(64);
+        let log = db.on_same_disk();
+        db.crash_after(2);
+        db.write_at(0, b"d").unwrap();
+        log.write_at(0, b"l").unwrap();
+        assert!(
+            log.sync().is_err(),
+            "the third operation on the disk crashes"
+        );
+        assert!(db.crashed() && log.crashed());
+        assert!(db.read_at(0, &mut [0]).is_err());
+        assert_eq!(db.ops(), 3);
+        assert_eq!(
+            log.on_same_disk_with(b"x".to_vec())
+                .crash_image(CrashMode::LoseUnsynced),
+            b"x"
+        );
     }
 
     #[test]

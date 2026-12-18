@@ -149,9 +149,25 @@ own has no snapshot to look its target up in.
     point read stops at the first message it meets.
   - Nodes changed in a transaction are kept in memory and written once at
     commit, copy-on-write, so the pending-page rule makes the tree crash safe.
-- **Write path:** an append-only log with group commit, which batches many
-  commits into one fsync. Durability is configurable: full sync, batched, or
-  in-memory only.
+- **Write path** (`src/storage/log.rs`, `src/storage/store.rs`):
+  - A commit appends one record with its changes to the log (`app.pdb-log`),
+    applies them to the tree in memory, and syncs per the durability setting:
+    `Full` (sync before `commit` returns), `Batched(interval)`, or `NoSync`.
+    Concurrent commits share syncs (group commit).
+  - The tree's changed nodes stay in memory until a **checkpoint**, which
+    writes them in one copy-on-write commit and records the last included
+    transaction in the header. It runs when the log reaches a size threshold,
+    on close, and after recovery. The log is then reset.
+  - The log grows in zero-filled chunks, so most appends don't change the
+    file size and a durable commit costs one cheap `fdatasync`. On ext4 and
+    NVMe that is about 7,000 durable commits/s, against 3,200 for committing
+    the tree directly. Without per-commit syncs it reaches about 300,000/s.
+  - **Recovery** opens the tree at its checkpoint, replays later log records,
+    checkpoints, and resets the log under a new salt. Record checksums cover
+    the salt, and records must carry consecutive transaction numbers, so
+    stale bytes from earlier generations or torn batches are never replayed.
+  - The pager header stores a random database id, which the log also
+    records, so a log from another database is refused.
 - **Read path:** pages are read through a pluggable storage layer
   (`src/storage/vfs.rs`) into a cache of decoded nodes with CLOCK eviction
   (`src/storage/cache.rs`). Prefix-compressed path keys are still planned.

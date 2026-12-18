@@ -802,12 +802,18 @@ impl<S: Storage> BeTree<S> {
 
     /// Durably commits every change since the last commit.
     pub fn commit(&mut self) -> Result<()> {
+        self.commit_checkpoint(self.pager.header().checkpoint_txn)
+    }
+
+    /// Like [`BeTree::commit`], and records in the header that the tree now
+    /// includes every log transaction up to `txn`.
+    pub fn commit_checkpoint(&mut self, txn: u64) -> Result<()> {
         let mut ids: Vec<_> = self.dirty.keys().copied().collect();
         ids.sort_unstable(); // write in file order
         for id in ids {
             self.pager.write_page(id, &self.dirty[&id].encode())?;
         }
-        self.pager.commit(self.root)?;
+        self.pager.commit_checkpoint(self.root, txn)?;
         // The new nodes are committed now, and are the most recently used.
         let cache = self.cache.get_mut().unwrap_or_else(PoisonError::into_inner);
         for (id, node) in self.dirty.drain() {

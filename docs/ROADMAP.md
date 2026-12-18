@@ -39,7 +39,10 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       to a quarter of a page)
 - [ ] Streaming range iterator (today `range` collects its results)
 - [ ] Merge underfull nodes after deletes
-- [ ] Append-only log with group commit and crash recovery (`src/storage/log.rs`)
+- [x] Append-only log with group commit, durability modes, checkpoints and
+      crash recovery (`src/storage/log.rs`, `src/storage/store.rs`). The
+      crash sweep over both files is in `tests/crash_store.rs`. Write
+      transactions buffer their changes, which MVCC builds on next.
 - [ ] MVCC snapshots and optimistic write transactions with write-write
       conflict checks (`src/storage/mvcc.rs`)
 - [ ] Fuzz targets for page and log decoding (`cargo-fuzz`)

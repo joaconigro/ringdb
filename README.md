@@ -10,9 +10,10 @@ users/42/address/city  → "Salta"
 orders/7/customer      → @users/42   (a link, not a copy)
 ```
 
-**Status:** early. The foundations (paths, key encoding, values) and the file
-format (checksummed pages, crash-safe header) exist. The tree, log and
-transactions come next.
+**Status:** early. The storage engine works: a crash-safe Bε-tree in one
+file, a page cache, and a write-ahead log with atomic, durable transactions
+and group commit. Next come MVCC (concurrent readers and writers), then the
+path model on top (objects, links, indexes).
 See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and
 [docs/ROADMAP.md](docs/ROADMAP.md) for the plan.
 

@@ -60,7 +60,7 @@ pub const MIN_PAGE_SIZE: u32 = 1024;
 pub const MAX_PAGE_SIZE: u32 = 64 * 1024;
 
 const SLOT_SIZE: usize = 512;
-const HEADER_LEN: usize = 64;
+const HEADER_LEN: usize = 128;
 const CHECKSUM_LEN: usize = 4;
 /// `next` and `count` at the start of each free-list page.
 const FREELIST_PAGE_HEADER: usize = 12;
@@ -79,6 +79,12 @@ pub struct Header {
     pub freelist: PageId,
     /// Number of free page ids stored in the chain.
     pub free_count: u64,
+    /// Random id chosen when the database is created. The log records it
+    /// too, so a log file from another database is never replayed.
+    pub db_id: u64,
+    /// The last log transaction whose changes this commit includes. Recovery
+    /// replays only later log records.
+    pub checkpoint_txn: u64,
 }
 
 impl Header {
@@ -92,7 +98,9 @@ impl Header {
         b[32..40].copy_from_slice(&self.root.to_le_bytes());
         b[40..48].copy_from_slice(&self.freelist.to_le_bytes());
         b[48..56].copy_from_slice(&self.free_count.to_le_bytes());
-        // 56..60 reserved, zero.
+        b[56..64].copy_from_slice(&self.db_id.to_le_bytes());
+        b[64..72].copy_from_slice(&self.checkpoint_txn.to_le_bytes());
+        // 72..124 reserved, zero.
         let crc = crc32fast::hash(&b[..HEADER_LEN - CHECKSUM_LEN]);
         b[HEADER_LEN - CHECKSUM_LEN..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         b
@@ -118,6 +126,8 @@ impl Header {
             root: u64_at(32),
             freelist: u64_at(40),
             free_count: u64_at(48),
+            db_id: u64_at(56),
+            checkpoint_txn: u64_at(64),
         };
         let sane = valid_page_size(h.page_size)
             && h.page_count >= 1
@@ -211,6 +221,8 @@ impl<S: Storage> Pager<S> {
             root: 0,
             freelist: 0,
             free_count: 0,
+            db_id: crate::storage::random_u64(),
+            checkpoint_txn: 0,
         };
         storage.set_size(page_size as u64)?;
         // Both slots start valid, so a crash right after creation is harmless.
@@ -458,8 +470,14 @@ impl<S: Storage> Pager<S> {
     /// Durably commits every page written so far, with `root` as the new tree
     /// root, and writes the new free list. Syncs the data before the header,
     /// so a crash at any point leaves either the old or the new state, never
-    /// a mix.
+    /// a mix. Keeps the header's `checkpoint_txn`.
     pub fn commit(&mut self, root: PageId) -> Result<()> {
+        self.commit_checkpoint(root, self.header.checkpoint_txn)
+    }
+
+    /// Like [`Pager::commit`], and records that this commit includes every
+    /// log transaction up to `checkpoint_txn`.
+    pub fn commit_checkpoint(&mut self, root: PageId, checkpoint_txn: u64) -> Result<()> {
         self.check_poisoned()?;
         if root >= self.page_count {
             return Err(Error::InvalidArgument("root page out of range"));
@@ -512,6 +530,8 @@ impl<S: Storage> Pager<S> {
             root,
             freelist: chain.first().copied().unwrap_or(0),
             free_count: entries.len() as u64,
+            db_id: self.header.db_id,
+            checkpoint_txn,
         };
         let slot = (next.sequence % 2) as usize;
         // If either step fails, the new header may or may not be on disk, so
@@ -548,6 +568,8 @@ mod tests {
             root: 0,
             freelist: 0,
             free_count: 0,
+            db_id: 7,
+            checkpoint_txn: 0,
         }
     }
 
