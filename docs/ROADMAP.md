@@ -41,10 +41,15 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [ ] Merge underfull nodes after deletes
 - [x] Append-only log with group commit, durability modes, checkpoints and
       crash recovery (`src/storage/log.rs`, `src/storage/store.rs`). The
-      crash sweep over both files is in `tests/crash_store.rs`. Write
-      transactions buffer their changes, which MVCC builds on next.
-- [ ] MVCC snapshots and optimistic write transactions with write-write
-      conflict checks (`src/storage/mvcc.rs`)
+      crash sweep over both files is in `tests/crash_store.rs`.
+- [x] MVCC: snapshot reads and optimistic write transactions with write-write
+      conflict checks, over a version overlay folded into the tree
+      (`src/storage/mvcc.rs`, `src/storage/store.rs`). Model test of snapshot
+      isolation and threaded bank-transfer stress tests in `tests/mvcc.rs`.
+- [ ] Readers that never wait: immutable (persistent) tree nodes, so folds
+      and checkpoints build a new root while readers keep the old one
+- [ ] A background timer for `Durability::Batched`, so the last commits are
+      synced even when no further commit arrives
 - [ ] Fuzz targets for page and log decoding (`cargo-fuzz`)
 - [ ] Benchmarks against SQLite and redb (`criterion`)
 

@@ -11,8 +11,8 @@ process, no SQL, and no tables or collections.
   languages, and a WebAssembly build for browsers.
 - **Fast reads and writes:** reads close to indexed B-tree speed, and writes
   close to LSM-tree speed.
-- **Concurrent:** readers never block, and writers that touch different paths
-  never block each other.
+- **Concurrent:** readers never wait for writers, and writers that touch
+  different paths never block each other.
 - **Safe:** atomic transactions, crash recovery, a checksum on every page, and
   optional encryption at rest.
 
@@ -151,7 +151,8 @@ own has no snapshot to look its target up in.
     commit, copy-on-write, so the pending-page rule makes the tree crash safe.
 - **Write path** (`src/storage/log.rs`, `src/storage/store.rs`):
   - A commit appends one record with its changes to the log (`app.pdb-log`),
-    applies them to the tree in memory, and syncs per the durability setting:
+    adds them to the in-memory version overlay (see MVCC), and syncs per the
+    durability setting:
     `Full` (sync before `commit` returns), `Batched(interval)`, or `NoSync`.
     Concurrent commits share syncs (group commit).
   - The tree's changed nodes stay in memory until a **checkpoint**, which
@@ -188,7 +189,8 @@ own has no snapshot to look its target up in.
   the old header always points at intact data.
 - **Free pages:** a page freed by a transaction is still referenced by the
   last commit, so it becomes reusable only once the next commit is durable.
-  With MVCC it will also wait until no snapshot can still see it. The free
+  Snapshots never read old pages (they read the shared tree plus the version
+  overlay, see MVCC), so they need no extra rule here. The free
   list is itself a copy-on-write chain of pages, which the header points
   to.
 - **I/O failures are fatal to the handle.** After a failed `fsync`, the OS
@@ -199,14 +201,41 @@ own has no snapshot to look its target up in.
 
 ## Concurrency: MVCC
 
-- Every reader gets a consistent snapshot and never waits.
+(`src/storage/mvcc.rs`, `src/storage/store.rs`)
+
+- Every reader gets a consistent snapshot: it sees exactly the transactions
+  up to the one it started on, however many commit while it is open.
 - Writers use optimistic transactions, so two writers touching different
   paths both succeed. This is a real advantage over SQLite, which allows only
   one writer at a time. Commits are still ordered through the log, but the
-  slow work (building the write set) runs in parallel.
+  slow work (building the write set) runs in parallel, and concurrent durable
+  commits share one sync: on ext4 and NVMe, 1 thread makes about 7,000
+  durable commits/s, 4 threads about 13,000, and 16 threads about 53,000.
 - **Snapshot isolation by default:** at commit time a transaction is checked
   only for write-write conflicts, meaning another transaction committed a
-  write to one of its keys after its snapshot was taken.
+  write to one of its keys after its snapshot was taken. The first committer
+  wins; the other gets `Error::Conflict` and retries on a new snapshot.
+- **How it works:**
+  - The tree holds the state as of a *fold point*. Newer transactions live
+    in an in-memory **version overlay**: for each key, its versions tagged
+    with their transaction number. A read checks the overlay for the newest
+    version at or below its snapshot, and falls back to the tree.
+  - Versions older than every open snapshot are **folded** into the tree
+    after each commit. The overlay therefore stays small unless a snapshot
+    is held open.
+  - The conflict check reads the newest version of each written key from the
+    overlay. The transaction's own snapshot stays registered until the check
+    is done, so the versions it must see cannot be folded away first.
+  - Under `Full`, a commit becomes visible to new snapshots only once it is
+    durable. A reader therefore never sees, and never builds on, a commit
+    that a crash could undo. The other modes make it visible at once.
+  - A checkpoint needs every transaction folded, so a snapshot held open
+    postpones checkpoints and lets the log grow, as with SQLite's WAL.
+    `Store::checkpoint` returns `false` when that happens.
+- **Readers do wait briefly** while a fold applies versions to the tree
+  (microseconds) and during a checkpoint (one sync of the database file),
+  because both change the tree in place. Immutable tree nodes would remove
+  that wait; it is on the roadmap.
 - **Serializable as an opt-in:** read sets (keys and scanned ranges) are also
   validated. This is the part that tracks reads.
 - **Integrity under snapshot isolation.** Snapshot isolation allows write

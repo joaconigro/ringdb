@@ -64,7 +64,7 @@ fn workload(db: &FaultyStorage, log: &FaultyStorage, durability: Durability) -> 
         attempted: 0,
         durable: 0,
     };
-    let Ok(mut store) = Store::open(db, log, options(durability)) else {
+    let Ok(store) = Store::open(db, log, options(durability)) else {
         return run; // crashed while creating the database
     };
     for n in 1..=TXNS {
@@ -103,7 +103,7 @@ fn check_recovery(
     let db = FaultyStorage::from_vec(db_image);
     let log = db.on_same_disk_with(log_image);
     let opts = options(durability);
-    let mut store = match Store::open(&db, &log, opts.clone()) {
+    let store = match Store::open(&db, &log, opts.clone()) {
         Ok(store) => store,
         // A crash while creating the database may leave no database at all.
         Err(_) if run.acked == 0 && run.durable == 0 => return,
@@ -132,12 +132,17 @@ fn check_recovery(
         .tree()
         .check()
         .unwrap_or_else(|e| panic!("{what}: invariants broken: {e}"));
-    let p = store.tree().pager();
-    assert_eq!(
-        p.page_count() as usize,
-        1 + stats.pages + p.free_page_count() + p.freelist_page_count(),
-        "{what}: pages leaked"
-    );
+    {
+        // Holding the tree guard while committing would deadlock with the
+        // fold, so scope it.
+        let tree = store.tree();
+        let p = tree.pager();
+        assert_eq!(
+            p.page_count() as usize,
+            1 + stats.pages + p.free_page_count() + p.freelist_page_count(),
+            "{what}: pages leaked"
+        );
+    }
 
     // The recovered store keeps working, and survives another reopen.
     let mut tx = store.write().unwrap();

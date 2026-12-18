@@ -24,6 +24,9 @@ pub enum Error {
     Corrupt(String),
     /// An argument was out of range, such as an unsupported page size.
     InvalidArgument(&'static str),
+    /// A transaction that committed after this one's snapshot wrote one of
+    /// the same keys. Nothing was written; retry on a new snapshot.
+    Conflict,
     /// An earlier write or sync failed, so the in-memory state can no longer
     /// be trusted to match the disk. Reopen the database to recover.
     Poisoned,
@@ -41,6 +44,7 @@ impl fmt::Display for Error {
             Error::UnsupportedVersion(v) => write!(f, "unsupported file format version {v}"),
             Error::Corrupt(what) => write!(f, "database is corrupt: {what}"),
             Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
+            Error::Conflict => write!(f, "write conflict with a concurrent transaction; retry"),
             Error::Poisoned => write!(f, "an earlier I/O failure poisoned this handle; reopen it"),
         }
     }

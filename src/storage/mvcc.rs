@@ -1,0 +1,235 @@
+//! Multi-version concurrency control: the in-memory version overlay and the
+//! registry of open snapshots. [`crate::storage::store`] does the locking.
+//!
+//! # Model
+//!
+//! Every committed transaction has a number. A **snapshot** at number `S`
+//! sees exactly the transactions numbered `≤ S`.
+//!
+//! The tree holds the state as of some fold point `F`. Every transaction
+//! after it lives in the overlay ([`Versions`]) as versions tagged with their
+//! number. A read at snapshot `S` takes the newest overlay version `≤ S` and
+//! falls back to the tree when there is none.
+//!
+//! That fallback is correct as long as `F ≤ S` for every open snapshot: the
+//! tree then holds no change a reader must not see, and every change between
+//! `F` and `S` is still in the overlay. So versions are **folded** into the
+//! tree only up to the oldest open snapshot ([`Snapshots::oldest`]).
+//!
+//! # Conflicts
+//!
+//! A writer works on a snapshot `S`, and its fold point is `≤ S`, so every
+//! transaction committed after `S` is still in the overlay. At commit, a key
+//! it wrote with an overlay version newer than `S` means a concurrent
+//! transaction wrote it first: a write-write conflict. The first committer
+//! wins. This is snapshot isolation.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
+
+use crate::storage::log::Change;
+
+type Key = Vec<u8>;
+type Val = Vec<u8>;
+
+/// Committed versions not yet folded into the tree.
+#[derive(Debug, Default)]
+pub struct Versions {
+    /// Each key's versions, oldest first: `(txn, value or None for delete)`.
+    by_key: BTreeMap<Key, VecDeque<(u64, Option<Val>)>>,
+    /// The keys each transaction wrote, oldest first, for folding in order.
+    by_txn: VecDeque<(u64, Vec<Key>)>,
+}
+
+impl Versions {
+    /// Adds the changes of transaction `txn`, which must be newer than every
+    /// transaction already added.
+    pub fn insert(&mut self, txn: u64, changes: &[Change]) {
+        debug_assert!(self.by_txn.back().is_none_or(|(t, _)| *t < txn));
+        let mut keys = Vec::with_capacity(changes.len());
+        for (key, value) in changes {
+            self.by_key
+                .entry(key.clone())
+                .or_default()
+                .push_back((txn, value.clone()));
+            keys.push(key.clone());
+        }
+        self.by_txn.push_back((txn, keys));
+    }
+
+    /// The number of the newest transaction that wrote `key`, if it is in
+    /// the overlay.
+    pub fn newest_txn(&self, key: &[u8]) -> Option<u64> {
+        self.by_key.get(key).and_then(|v| v.back()).map(|(t, _)| *t)
+    }
+
+    /// The value of `key` at `snapshot`: `Some(Some(v))` or `Some(None)` (a
+    /// delete) if the overlay decides it, `None` if the tree does.
+    pub fn read(&self, key: &[u8], snapshot: u64) -> Option<Option<Val>> {
+        self.by_key
+            .get(key)?
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= snapshot)
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Every key within the bounds that the overlay decides at `snapshot`,
+    /// in key order, with its value (`None` for a delete).
+    pub fn range(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+    ) -> Vec<(Key, Option<Val>)> {
+        if matches!((start, end), (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) if s > e)
+        {
+            return Vec::new(); // BTreeMap::range panics on inverted bounds
+        }
+        self.by_key
+            .range::<[u8], _>((start, end))
+            .filter_map(|(k, versions)| {
+                let (_, v) = versions.iter().rev().find(|(t, _)| *t <= snapshot)?;
+                Some((k.clone(), v.clone()))
+            })
+            .collect()
+    }
+
+    /// Removes every version from transactions `≤ through`, and returns them
+    /// in commit order, for applying to the tree.
+    pub fn drain_through(&mut self, through: u64) -> Vec<Change> {
+        let mut out = Vec::new();
+        while let Some((txn, _)) = self.by_txn.front() {
+            if *txn > through {
+                break;
+            }
+            let (txn, keys) = self.by_txn.pop_front().expect("checked");
+            for key in keys {
+                let versions = self.by_key.get_mut(&key).expect("indexed");
+                // Transactions fold in order, so this one's version is the
+                // oldest left for the key.
+                let (t, value) = versions.pop_front().expect("indexed");
+                debug_assert_eq!(t, txn);
+                if versions.is_empty() {
+                    self.by_key.remove(&key);
+                }
+                out.push((key, value));
+            }
+        }
+        out
+    }
+
+    /// Transactions in the overlay.
+    pub fn txn_count(&self) -> usize {
+        self.by_txn.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_txn.is_empty()
+    }
+}
+
+/// The numbers of the open snapshots, with how many are open at each.
+#[derive(Debug, Default)]
+pub struct Snapshots {
+    open: BTreeMap<u64, usize>,
+}
+
+impl Snapshots {
+    pub fn register(&mut self, txn: u64) {
+        *self.open.entry(txn).or_default() += 1;
+    }
+
+    pub fn unregister(&mut self, txn: u64) {
+        let count = self.open.get_mut(&txn).expect("snapshot was registered");
+        *count -= 1;
+        if *count == 0 {
+            self.open.remove(&txn);
+        }
+    }
+
+    /// The oldest open snapshot, if any.
+    pub fn oldest(&self) -> Option<u64> {
+        self.open.keys().next().copied()
+    }
+
+    /// How many snapshots are open.
+    pub fn count(&self) -> usize {
+        self.open.values().sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(k: &str, v: &str) -> Change {
+        (k.as_bytes().to_vec(), Some(v.as_bytes().to_vec()))
+    }
+
+    fn del(k: &str) -> Change {
+        (k.as_bytes().to_vec(), None)
+    }
+
+    #[test]
+    fn reads_the_newest_version_at_or_before_the_snapshot() {
+        let mut v = Versions::default();
+        v.insert(5, &[put("a", "5")]);
+        v.insert(7, &[del("a"), put("b", "7")]);
+        v.insert(9, &[put("a", "9")]);
+        assert_eq!(
+            v.read(b"a", 4),
+            None,
+            "older than the overlay: the tree decides"
+        );
+        assert_eq!(v.read(b"a", 5), Some(Some(b"5".to_vec())));
+        assert_eq!(v.read(b"a", 8), Some(None), "deleted at 7");
+        assert_eq!(v.read(b"a", 100), Some(Some(b"9".to_vec())));
+        assert_eq!(v.read(b"zz", 100), None);
+        assert_eq!(v.newest_txn(b"a"), Some(9));
+        assert_eq!(v.newest_txn(b"b"), Some(7));
+
+        let at = |s| v.range(Bound::Unbounded, Bound::Unbounded, s);
+        assert_eq!(at(4), vec![]);
+        assert_eq!(
+            at(7),
+            vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(b"7".to_vec()))]
+        );
+        assert!(
+            v.range(Bound::Included(b"b"), Bound::Excluded(b"a"), 100)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn drains_in_commit_order() {
+        let mut v = Versions::default();
+        v.insert(1, &[put("a", "1")]);
+        v.insert(2, &[put("a", "2"), put("b", "2")]);
+        v.insert(3, &[del("a")]);
+        assert_eq!(
+            v.drain_through(2),
+            vec![put("a", "1"), put("a", "2"), put("b", "2")]
+        );
+        assert_eq!(v.read(b"a", 2), None, "folded: the tree decides now");
+        assert_eq!(v.read(b"a", 3), Some(None));
+        assert_eq!(v.read(b"b", 3), None);
+        assert_eq!(v.txn_count(), 1);
+        assert_eq!(v.drain_through(10), vec![del("a")]);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn tracks_the_oldest_open_snapshot() {
+        let mut s = Snapshots::default();
+        assert_eq!(s.oldest(), None);
+        s.register(4);
+        s.register(4);
+        s.register(9);
+        assert_eq!((s.oldest(), s.count()), (Some(4), 3));
+        s.unregister(4);
+        assert_eq!(s.oldest(), Some(4), "one snapshot at 4 is still open");
+        s.unregister(4);
+        assert_eq!(s.oldest(), Some(9));
+    }
+}
