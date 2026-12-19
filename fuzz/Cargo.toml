@@ -1,0 +1,47 @@
+[package]
+name = "ringdb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ringdb = { path = ".." }
+
+# Not part of the ringdb package's build.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "db_file"
+path = "fuzz_targets/db_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_file"
+path = "fuzz_targets/log_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_page"
+path = "fuzz_targets/node_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_payload"
+path = "fuzz_targets/log_payload.rs"
+test = false
+doc = false
+bench = false

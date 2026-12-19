@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use proptest::prelude::*;
 use ringdb::Error;
 use ringdb::storage::format::MIN_PAGE_SIZE;
 use ringdb::storage::store::{Durability, Options, ReadTx, Store, WriteTx};
 use ringdb::storage::vfs::MemStorage;
-use proptest::prelude::*;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type S = Store<MemStorage, MemStorage>;
@@ -20,6 +20,9 @@ fn options(durability: Durability, checkpoint_bytes: u64) -> Options {
         checkpoint_bytes,
         page_size: MIN_PAGE_SIZE,
         cache_pages: 16,
+        // Low, so a third of the values are blobs in the log until a
+        // checkpoint moves them to pages.
+        blob_threshold: 100,
     }
 }
 
@@ -72,8 +75,14 @@ fn key(k: u8) -> Vec<u8> {
 }
 
 fn value(k: u8, v: u8) -> Vec<u8> {
-    // Large enough that a few dozen entries need several tree pages.
-    let mut out = vec![v; 40];
+    // Large enough that a few dozen entries need several tree pages. A
+    // third are large values: blobs, then overflow pages.
+    let len = if v.is_multiple_of(3) {
+        300 + 13 * k as usize
+    } else {
+        40
+    };
+    let mut out = vec![v; len];
     out.push(k);
     out
 }
@@ -86,6 +95,8 @@ struct Writer<'a> {
     /// The transaction its snapshot is of.
     snapshot: usize,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// True once it wrote a blob to the log, which postpones log resets.
+    pins_blobs: bool,
 }
 
 fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
@@ -123,12 +134,19 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             let want: Vec<_> = history[*t].clone().into_iter().rev().collect();
                             prop_assert_eq!(rev, want, "reader of {} ranges in reverse", t);
                             for k in 0..24 {
+                                let want = history[*t].get(&key(k)).cloned();
                                 prop_assert_eq!(
                                     r.get(&key(k)).unwrap(),
-                                    history[*t].get(&key(k)).cloned(),
+                                    want.clone(),
                                     "reader of {} gets",
                                     t
                                 );
+                                let streamed = r.get_reader(&key(k)).unwrap().map(|mut rd| {
+                                    let mut out = Vec::new();
+                                    std::io::Read::read_to_end(&mut rd, &mut out).unwrap();
+                                    out
+                                });
+                                prop_assert_eq!(streamed, want, "reader of {} streams", t);
                             }
                         }
                         if !readers.is_empty() {
@@ -143,6 +161,7 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             base: history[snapshot].clone(),
                             snapshot,
                             writes: BTreeMap::new(),
+                            pins_blobs: false,
                         });
                     }
                     Op::Put(i, k, v) | Op::Delete(i, k @ v) if !writers.is_empty() => {
@@ -153,7 +172,10 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             _ => None,
                         };
                         match &change {
-                            Some(val) => w.tx.put(&key(*k), val).unwrap(),
+                            Some(val) => {
+                                w.tx.put(&key(*k), val).unwrap();
+                                w.pins_blobs |= val.len() > opts.blob_threshold;
+                            }
                             None => w.tx.delete(&key(*k)),
                         }
                         w.writes.insert(key(*k), change);
@@ -220,8 +242,10 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             .chain(writers.iter().map(|w| w.snapshot))
                             .min();
                         // It can run exactly when no snapshot predates the
-                        // last commit.
-                        let expect = oldest.is_none_or(|t| t == history.len() - 1);
+                        // last commit, and no open transaction has blobs in
+                        // the log that a reset would discard.
+                        let expect = oldest.is_none_or(|t| t == history.len() - 1)
+                            && !writers.iter().any(|w| w.pins_blobs);
                         prop_assert_eq!(
                             done,
                             expect,

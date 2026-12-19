@@ -1,0 +1,73 @@
+# Benchmarks
+
+`benches/compare.rs` runs the same workloads on RingDB, SQLite (through
+rusqlite, bundled) and redb, with criterion:
+
+```sh
+cargo bench --bench compare            # everything, about 6 minutes
+cargo bench --bench compare -- scan    # groups whose name has "scan"
+```
+
+## Setup
+
+- Each engine uses a file in a temporary directory and a 64 MiB cache.
+  Keys are 16 bytes and values 100 bytes, except in the 1 MiB groups.
+- **Durable** commits wait for a full sync: RingDB `Durability::Full`,
+  SQLite in WAL mode with `synchronous=FULL` and `fullfsync=ON`, and redb
+  `Durability::Immediate`. On macOS, Rust's syncs (which RingDB and redb
+  use) are `F_FULLFSYNC`, and `fullfsync=ON` makes SQLite do the same.
+- **No sync** commits never wait for a sync: RingDB `Durability::NoSync`,
+  SQLite `synchronous=OFF`, and redb `Durability::None`. The guarantees
+  differ: RingDB still syncs at checkpoints, so a crash loses recent
+  commits but never corrupts the file, while SQLite with `synchronous=OFF`
+  can corrupt its database on power loss.
+- SQLite stores the pairs in a `WITHOUT ROWID` table, so its primary key
+  B-tree holds them directly, as the other two do.
+- The read groups preload 100,000 keys and then checkpoint (RingDB, and
+  SQLite's WAL), so they read from each engine's tree.
+
+## Results
+
+Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
+1.100, release build. Medians, from the run on 2026-12-19:
+
+| Workload | RingDB | SQLite | redb |
+|---|---|---|---|
+| Insert 10,000 pairs in one transaction | **3.6 ms** (2.8 M/s) | 8.5 ms (1.2 M/s) | 22.0 ms (0.45 M/s) |
+| Same, then checkpoint | 20.3 ms (0.49 M/s) | **9.0 ms** (1.1 M/s) | 25.1 ms (0.40 M/s) |
+| Commit 1 put, no sync | **5.8 µs** (173 k/s) | 11.0 µs (91 k/s) | 10.5 µs (95 k/s) |
+| Commit 1 put, durable | 3.0 ms (332/s) | 2.8 ms (360/s) | 2.9 ms (339/s) |
+| Get a random key of 100,000 | 0.89 µs | 1.70 µs | **0.86 µs** |
+| Scan 100 keys from a random one | 17.9 µs | 16.4 µs | **3.1 µs** |
+| Put a 1 MiB value, no sync | 4.6 ms (217 MiB/s) | 1.05 ms (957 MiB/s) | **0.60 ms** (1.6 GiB/s) |
+| Get a 1 MiB value | 208 µs (4.7 GiB/s) | 992 µs (1.0 GiB/s) | **99 µs** (9.9 GiB/s) |
+
+## What they show
+
+- **Commits are RingDB's strength.** A commit appends one log record and
+  inserts into the in-memory overlay. The tree work happens in batched
+  folds and checkpoints, whose cost the single-put commit numbers include,
+  amortized. RingDB is about twice as fast as SQLite and redb there.
+- **Durable commits are bound by the sync**, about 3 ms for `F_FULLFSYNC`
+  on this machine, for all three. Concurrent RingDB commits share syncs
+  (group commit), which this single-threaded benchmark does not show.
+- **Building the tree costs RingDB more than SQLite.** Timing the checkpoint
+  too, the bulk insert takes 20 ms against SQLite's 9 ms. About 9 ms of
+  that is three full syncs, which SQLite skips under `synchronous=OFF`; the
+  rest is the tree.
+- **Point reads match redb and are twice as fast as SQLite**, thanks to the
+  cache of decoded nodes.
+- **Scans are 6 times slower than redb's.** A range chunk collects one
+  leaf's entries, copying every key and value, and merges in the overlay.
+  redb reads entries in place. This is the case for the optional item of
+  reading nodes in place, and for copying less per chunk.
+- **Scans of recent commits are slower still.** Before the checkpoint, the
+  100,000 keys of ten large transactions are all in the overlay (a fold
+  needs 256 transactions), and each chunk copies up to 256 overlay entries
+  however few the iterator then takes: 62 µs per 100 keys.
+- **Large values pay for checkpoints.** Every 4 MiB of log
+  (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
+  values into pages and syncs. Without checkpoints, 1 MiB puts run at
+  about 4.5 GiB/s, and a checkpoint copies at about 2.6 GB/s in memory, so
+  the syncs and the second write dominate. A larger `checkpoint_bytes`
+  spreads them over more data.

@@ -30,6 +30,10 @@ pub enum Error {
     /// An earlier write or sync failed, so the in-memory state can no longer
     /// be trusted to match the disk. Reopen the database to recover.
     Poisoned,
+    /// A large value was read from where it was before a checkpoint moved
+    /// it. The store catches this and reads the value again from its new
+    /// place, so its public methods never return it.
+    Stale,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +50,7 @@ impl fmt::Display for Error {
             Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
             Error::Conflict => write!(f, "write conflict with a concurrent transaction; retry"),
             Error::Poisoned => write!(f, "an earlier I/O failure poisoned this handle; reopen it"),
+            Error::Stale => write!(f, "a large value moved while it was read; read it again"),
         }
     }
 }

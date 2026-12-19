@@ -35,6 +35,9 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       1,024 pages, and about 1.36M/s when the whole tree fits.
 - [ ] Optional: read nodes in place instead of decoding them, to speed up
       cache misses. Worth doing only if benchmarks show cold reads matter.
+      They show hot scans matter: 100 keys take 17.9 µs against redb's
+      3.1 µs, since a range chunk copies every entry of its leaf
+      (`docs/BENCHMARKS.md`).
 - [x] Overflow pages for values over 1/4 page, up to 256 MiB
       (`src/storage/betree.rs`). Covered by the model test and the crash
       sweep. In memory: about 0.85 to 3.2 GB/s writes and 2.8 to 8.4 GB/s
@@ -43,8 +46,14 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       512-byte units of unit pages, in one or two runs, tracked by a
       copy-on-write unit table (format version 2). 2 KB values now take 1.06
       times their size instead of 2.06, 1.1 KB values 1.46 instead of 3.75
-- [ ] Streaming reads and writes of large values, so a 100 MB value is not
-      held in memory several times (overlay, log record, tree)
+- [x] Streaming reads and writes of large values: values over 64 KiB go to
+      the log as blob records when they are put (`WriteTx::put_from` takes a
+      reader), and the record, overlay, tree and recovery hold references.
+      Checkpoints copy them to pages a page at a time, and
+      `ReadTx::get_reader` streams them back (`src/storage/blob.rs`). A
+      64 MiB value peaks at about 1 MiB of heap on every path
+      (`tests/large_values.rs`). The crash sweep and the MVCC model test
+      cover blobs.
 - [x] Streaming range iterator: `iter` on the tree, `ReadTx` and `WriteTx`,
       in chunks of one leaf (and at most 256 overlay keys), holding no lock
       between chunks. About 5M entries/s for a full scan in memory.
@@ -74,8 +83,22 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       the log at most one interval after each commit, so the last commits
       are synced even when no further commit arrives. Commits no longer wait
       for syncs, and dropping the store syncs what is due
-- [ ] Fuzz targets for page and log decoding (`cargo-fuzz`)
-- [ ] Benchmarks against SQLite and redb (`criterion`)
+- [x] Fuzz targets for page and log decoding (`cargo-fuzz`, in `fuzz/`):
+      whole database files, logs built from records and blobs, node pages
+      and record payloads. The harnesses recompute checksums, so the fuzzer
+      reaches the structure behind them, and check that a sound file stays
+      sound through writes and reopening (`src/storage/fuzzing.rs`).
+      `tests/fuzz_smoke.rs` runs them on stable. They found two overflows
+      on damaged files (a page offset, the header sequence number), and
+      tree descents now stop at 64 levels so a cycle cannot hang a read.
+- [x] Benchmarks against SQLite and redb (`criterion`, `benches/compare.rs`,
+      results in `docs/BENCHMARKS.md`). RingDB commits about twice as fast
+      as both, and its point reads match redb's and are twice as fast as
+      SQLite's. Scans are 6 times slower than redb's, and building the
+      tree at checkpoints costs more than SQLite's inserts.
+- [ ] Scans copy less: a range chunk copies every entry of its leaf, and
+      up to 256 overlay entries, however few the iterator takes. Scanning
+      100 recent keys still in the overlay takes 62 µs.
 
 ## M2: Path model
 

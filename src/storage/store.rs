@@ -64,6 +64,25 @@
 //! read that no longer finds a version in the overlay is sure to find the
 //! tree that holds it.
 //!
+//! # Large values
+//!
+//! A value over [`Options::blob_threshold`] is written to the log when it is
+//! put, as a blob record, and the transaction, its commit record, the
+//! overlay and the tree hold only a [`crate::storage::blob::Blob`] that reads
+//! it from there (see [`crate::storage::log`]). A checkpoint copies it to
+//! overflow pages a page at a time. [`WriteTx::put_from`] streams a value
+//! in from a reader, and [`ReadTx::get_reader`] streams one out, so a large
+//! value is never held in memory whole. `get` and range reads still return
+//! whole values.
+//!
+//! A transaction that wrote a blob **pins** it until it commits or is
+//! dropped, and a checkpoint does not reset the log while a blob is pinned:
+//! an open transaction holding a large value postpones checkpoints, as an
+//! open snapshot does. A checkpoint that resets the log moves the blobs
+//! that readers may still hold; a read that finds its blob gone gets
+//! [`Error::Stale`] internally and looks the value up again, in the tree the
+//! checkpoint published before the reset.
+//!
 //! # Recovery
 //!
 //! [`Store::open`] opens the tree at its last checkpoint, replays the log
@@ -88,7 +107,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::storage::betree::{BeTree, DEFAULT_CACHE_PAGES, TreeSnapshot, as_slice};
+use crate::storage::betree::{BeTree, DEFAULT_CACHE_PAGES, TreeSnapshot, ValueCursor, as_slice};
+use crate::storage::blob::{Data, READ_CHUNK};
 use crate::storage::format::DEFAULT_PAGE_SIZE;
 use crate::storage::log::{Change, Log};
 use crate::storage::mvcc::{Snapshots, Versions};
@@ -130,7 +150,13 @@ pub struct Options {
     pub page_size: u32,
     /// Pages held by the page cache.
     pub cache_pages: usize,
+    /// Values larger than this are written to the log as soon as they are
+    /// put, and held by reference from then on (see "Large values").
+    pub blob_threshold: usize,
 }
+
+/// Values above this size are written to the log when they are put.
+pub const DEFAULT_BLOB_THRESHOLD: usize = 64 << 10;
 
 impl Default for Options {
     fn default() -> Self {
@@ -139,6 +165,7 @@ impl Default for Options {
             checkpoint_bytes: 4 << 20,
             page_size: DEFAULT_PAGE_SIZE,
             cache_pages: DEFAULT_CACHE_PAGES,
+            blob_threshold: DEFAULT_BLOB_THRESHOLD,
         }
     }
 }
@@ -149,7 +176,7 @@ impl Default for Options {
 
 /// An ordered key-value store with snapshot reads and atomic, durable,
 /// optimistic write transactions.
-pub struct Store<D: Storage, L: Storage> {
+pub struct Store<D: Storage, L: Storage + 'static> {
     /// The tree as of the fold point `folded`. Only writers lock it: folds
     /// and checkpoints.
     tree: Mutex<BeTree<D>>,
@@ -274,7 +301,7 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
     }
 }
 
-impl<D: Storage, L: Storage> Store<D, L> {
+impl<D: Storage, L: Storage + 'static> Store<D, L> {
     fn check_poisoned(&self) -> Result<()> {
         // The log is poisoned on its own when a background sync fails.
         if self.poisoned.load(Ordering::Acquire) || self.log.is_poisoned() {
@@ -324,20 +351,48 @@ impl<D: Storage, L: Storage> Store<D, L> {
     }
 
     fn get_at(&self, key: &[u8], snapshot: u64) -> Result<Option<Val>> {
+        retry_stale(|| {
+            self.check_poisoned()?;
+            // Overlay first, then the tree, never both locks at once. A fold
+            // holds both while it moves versions, so whichever side of a fold
+            // each read falls on, the version is found in one place or the
+            // other. A blob is read after the overlay's lock is released.
+            let decided = read(&self.versions).read(key, snapshot);
+            if let Some(decided) = decided {
+                return decided.map(Data::into_vec).transpose();
+            }
+            self.view().get(key)
+        })
+    }
+
+    /// Where the value of `key` at `snapshot` is, for reading it in pieces.
+    fn locate_at(&self, key: &[u8], snapshot: u64) -> Result<Option<Source<D>>> {
         self.check_poisoned()?;
-        // Overlay first, then the tree, never both locks at once. A fold
-        // holds both while it moves versions, so whichever side of a fold
-        // each read falls on, the version is found in one place or the other.
-        if let Some(decided) = read(&self.versions).read(key, snapshot) {
-            return Ok(decided);
+        let decided = read(&self.versions).read(key, snapshot);
+        if let Some(decided) = decided {
+            return Ok(decided.map(Source::Data));
         }
-        self.view().get(key)
+        Ok(self.view().value(key)?.map(Source::Tree))
+    }
+
+    fn reader_at(&self, key: &[u8], snapshot: u64) -> Result<Option<ValueReader<'_, D, L>>> {
+        let source = retry_stale(|| self.locate_at(key, snapshot))?;
+        Ok(source.map(|source| ValueReader::new(self, key, Some(snapshot), source)))
     }
 
     /// The first part of a range at `snapshot`, and where the rest starts.
     /// Takes each lock briefly, overlay first, like `get_at`, so iterators
     /// hold no lock between chunks.
     fn chunk_at(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+    ) -> Result<StoreChunk> {
+        retry_stale(|| self.try_chunk_at(start, end, snapshot))
+    }
+
+    fn try_chunk_at(
         &self,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
@@ -366,12 +421,21 @@ impl<D: Storage, L: Storage> Store<D, L> {
             (None, Some(last)) => Some(Bound::Excluded(last)),
             (None, None) => None,
         };
-        Ok((merge(chunk.entries, overlay, false), rest))
+        Ok((merge(chunk.entries, read_all(overlay)?, false), rest))
     }
 
     /// The mirror of [`Store::chunk_at`]: the last part of the range, in
     /// descending order, and where the rest of the range ends.
     fn chunk_at_rev(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+    ) -> Result<StoreChunk> {
+        retry_stale(|| self.try_chunk_at_rev(start, end, snapshot))
+    }
+
+    fn try_chunk_at_rev(
         &self,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
@@ -400,7 +464,7 @@ impl<D: Storage, L: Storage> Store<D, L> {
             (None, Some(last)) => Some(Bound::Excluded(last)),
             (None, None) => None,
         };
-        Ok((merge(chunk.entries, overlay, true), rest))
+        Ok((merge(chunk.entries, read_all(overlay)?, true), rest))
     }
 
     fn iter_at<'a>(
@@ -408,7 +472,7 @@ impl<D: Storage, L: Storage> Store<D, L> {
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         snapshot: u64,
-        writes: &'a BTreeMap<Key, Option<Val>>,
+        writes: &'a BTreeMap<Key, Option<Data>>,
         rev: bool,
     ) -> Iter<'a, D, L> {
         let empty = crate::storage::is_empty_range(start, end);
@@ -445,20 +509,24 @@ impl<D: Storage, L: Storage> Store<D, L> {
             store: self,
             snapshot: Some(self.begin()),
             writes: BTreeMap::new(),
+            pins: 0,
         })
     }
 
-    /// Commits `changes` made on `snapshot`, and unregisters the snapshot.
-    fn commit(&self, snapshot: u64, changes: Vec<Change>) -> Result<u64> {
+    /// Commits `changes` made on `snapshot`, unregisters the snapshot, and
+    /// unpins the transaction's `pins` blobs.
+    fn commit(&self, snapshot: u64, changes: Vec<Change>, pins: usize) -> Result<u64> {
         // The snapshot stays registered through the conflict check: it keeps
-        // the fold from removing versions the check must see.
-        struct Release<'a, D: Storage, L: Storage>(&'a Store<D, L>, u64);
-        impl<D: Storage, L: Storage> Drop for Release<'_, D, L> {
+        // the fold from removing versions the check must see. The blobs stay
+        // pinned until the record that refers to them is appended.
+        struct Release<'a, D: Storage, L: Storage + 'static>(&'a Store<D, L>, u64, usize);
+        impl<D: Storage, L: Storage + 'static> Drop for Release<'_, D, L> {
             fn drop(&mut self) {
                 self.0.end(self.1);
+                self.0.log.unpin(self.2);
             }
         }
-        let release = Release(self, snapshot);
+        let release = Release(self, snapshot, pins);
         self.check_poisoned()?;
 
         let txn = {
@@ -607,6 +675,12 @@ impl<D: Storage, L: Storage> Store<D, L> {
     fn checkpoint_inner(&self) -> Result<bool> {
         // No commits while the log is reset.
         let last_txn = lock(&self.commit);
+        // A transaction still open has blobs in the log that a reset would
+        // discard. (One may write a blob after this check; then the reset
+        // below declines, and a later checkpoint resets.)
+        if self.log.is_pinned() {
+            return Ok(false);
+        }
         self.log.sync_all()?;
         self.publish_durable();
         self.fold()?;
@@ -621,7 +695,7 @@ impl<D: Storage, L: Storage> Store<D, L> {
             self.publish(&tree);
         }
         self.checkpointed.store(*last_txn, Ordering::Release);
-        self.log.reset(*last_txn).map(|_| true)
+        self.log.reset(*last_txn)
     }
 
     /// Checkpoints and closes the store, leaving the log empty.
@@ -672,6 +746,27 @@ impl<D: Storage, L: Storage> Store<D, L> {
 
 fn apply<D: Storage>(tree: &mut BeTree<D>, changes: Vec<Change>) -> Result<()> {
     tree.write_batch(changes)
+}
+
+/// Runs `op` until it does not fail with [`Error::Stale`]. A read gets that
+/// error when a checkpoint moved a large value out of the log while the read
+/// held it. The checkpoint published the tree that holds the value in pages
+/// before it reset the log, so the next try finds it there.
+fn retry_stale<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match op() {
+            Err(Error::Stale) => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Reads the values of overlay entries into memory.
+fn read_all(entries: Vec<(Key, Option<Data>)>) -> Result<Vec<(Key, Option<Val>)>> {
+    entries
+        .into_iter()
+        .map(|(k, v)| Ok((k, v.map(Data::into_vec).transpose()?)))
+        .collect()
 }
 
 /// Entries of one range chunk, and where the rest of the range starts.
@@ -728,7 +823,7 @@ impl SyncTimer {
 }
 
 impl TimerShared {
-    fn run<L: Storage>(&self, log: &Log<L>) {
+    fn run<L: Storage + 'static>(&self, log: &Log<L>) {
         loop {
             let mut state = lock(&self.state);
             let stopping = loop {
@@ -789,14 +884,14 @@ const REPLAY_BATCH: usize = 4096;
 /// overlay at once.
 const OVERLAY_CHUNK: usize = 256;
 
-static NO_WRITES: BTreeMap<Key, Option<Val>> = BTreeMap::new();
+static NO_WRITES: BTreeMap<Key, Option<Data>> = BTreeMap::new();
 
 /// A streaming range read at a snapshot, from [`ReadTx::iter`] or
 /// [`WriteTx::iter`]. It reads in chunks and holds no lock between them, so
 /// commits, folds and checkpoints proceed while it is open. It sees exactly
 /// its snapshot (plus, for a write transaction, that transaction's changes
 /// as they were when the iterator was made).
-pub struct Iter<'a, D: Storage, L: Storage> {
+pub struct Iter<'a, D: Storage, L: Storage + 'static> {
     store: &'a Store<D, L>,
     snapshot: u64,
     /// The current chunk.
@@ -812,9 +907,9 @@ pub struct Iter<'a, D: Storage, L: Storage> {
     own: std::iter::Peekable<OwnWrites<'a>>,
 }
 
-type OwnWrites<'a> = Box<dyn Iterator<Item = (&'a Key, &'a Option<Val>)> + 'a>;
+type OwnWrites<'a> = Box<dyn Iterator<Item = (&'a Key, &'a Option<Data>)> + 'a>;
 
-impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
+impl<D: Storage, L: Storage + 'static> Iterator for Iter<'_, D, L> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -861,7 +956,7 @@ impl<D: Storage, L: Storage> Iterator for Iter<'_, D, L> {
                 Greater => {}
             }
             if let Some((k, Some(v))) = self.own.next() {
-                return Some(Ok((k.clone(), v.clone())));
+                return Some(v.to_vec().map(|v| (k.clone(), v)));
             } // an own delete hides the key
         }
     }
@@ -887,12 +982,12 @@ fn merge(base: Vec<(Key, Val)>, overlay: Vec<(Key, Option<Val>)>, desc: bool) ->
 
 /// A read snapshot. It sees the same data however long it stays open, and
 /// it holds back folding and checkpoints while it does: keep it short.
-pub struct ReadTx<'a, D: Storage, L: Storage> {
+pub struct ReadTx<'a, D: Storage, L: Storage + 'static> {
     store: &'a Store<D, L>,
     snapshot: u64,
 }
 
-impl<D: Storage, L: Storage> ReadTx<'_, D, L> {
+impl<D: Storage, L: Storage + 'static> ReadTx<'_, D, L> {
     /// The transaction this snapshot sees up to.
     pub fn snapshot(&self) -> u64 {
         self.snapshot
@@ -900,6 +995,14 @@ impl<D: Storage, L: Storage> ReadTx<'_, D, L> {
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.store.get_at(key, self.snapshot)
+    }
+
+    /// A reader that streams the value of `key`, a piece at a time, so a
+    /// large value is never held in memory whole. It reads this snapshot's
+    /// value however long it stays open, and holds back the reuse of the
+    /// value's pages while it does.
+    pub fn get_reader(&self, key: &[u8]) -> Result<Option<ValueReader<'_, D, L>>> {
+        self.store.reader_at(key, self.snapshot)
     }
 
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -919,7 +1022,7 @@ impl<D: Storage, L: Storage> ReadTx<'_, D, L> {
     }
 }
 
-impl<D: Storage, L: Storage> Drop for ReadTx<'_, D, L> {
+impl<D: Storage, L: Storage + 'static> Drop for ReadTx<'_, D, L> {
     fn drop(&mut self) {
         self.store.end(self.snapshot);
     }
@@ -927,29 +1030,70 @@ impl<D: Storage, L: Storage> Drop for ReadTx<'_, D, L> {
 
 /// A write transaction on a snapshot. Reads through it see its own changes.
 /// Dropping it discards them.
-pub struct WriteTx<'a, D: Storage, L: Storage> {
+pub struct WriteTx<'a, D: Storage, L: Storage + 'static> {
     store: &'a Store<D, L>,
     /// `None` once `commit` has taken over unregistering it.
     snapshot: Option<u64>,
-    writes: BTreeMap<Key, Option<Val>>,
+    writes: BTreeMap<Key, Option<Data>>,
+    /// Blobs this transaction wrote to the log, which stay pinned until it
+    /// commits or is dropped.
+    pins: usize,
 }
 
-impl<D: Storage, L: Storage> WriteTx<'_, D, L> {
+impl<D: Storage, L: Storage + 'static> WriteTx<'_, D, L> {
     fn snapshot(&self) -> u64 {
         self.snapshot.expect("open until commit")
     }
 
     /// Stores `value` under `key` when the transaction commits.
+    ///
+    /// A value over [`Options::blob_threshold`] is written to the log now,
+    /// straight from `value`, and the transaction keeps only a reference to
+    /// it: see "Large values".
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        // Check the tree's limits now, so a logged transaction can always be
-        // applied, during folds and during replay.
+        self.check_limits(key, value.len() as u64)?;
+        let data = if value.len() > self.store.options.blob_threshold {
+            Data::Blob(self.store.log.write_blob(value)?)
+        } else {
+            Data::Inline(value.to_vec())
+        };
+        self.insert_put(key, data);
+        Ok(())
+    }
+
+    /// Like [`WriteTx::put`], with the value's `len` bytes read from
+    /// `reader`. A large value is streamed into the log a chunk at a time,
+    /// so it is never held in memory whole. Fails if the reader ends early,
+    /// leaving the transaction as it was.
+    pub fn put_from(&mut self, key: &[u8], len: u64, mut reader: impl std::io::Read) -> Result<()> {
+        self.check_limits(key, len)?;
+        let data = if len as usize > self.store.options.blob_threshold {
+            Data::Blob(self.store.log.write_blob_from(len, reader)?)
+        } else {
+            let mut value = vec![0u8; len as usize];
+            reader.read_exact(&mut value)?;
+            Data::Inline(value)
+        };
+        self.insert_put(key, data);
+        Ok(())
+    }
+
+    fn insert_put(&mut self, key: &[u8], data: Data) {
+        if matches!(data, Data::Blob(_)) {
+            self.pins += 1;
+        }
+        self.writes.insert(key.to_vec(), Some(data));
+    }
+
+    /// Checks the tree's limits now, so a logged transaction can always be
+    /// applied, during folds and during replay.
+    fn check_limits(&self, key: &[u8], len: u64) -> Result<()> {
         if key.len() > self.store.max_key_len {
             return Err(Error::InvalidArgument("key too long"));
         }
-        if value.len() > self.store.max_value_len {
+        if len > self.store.max_value_len as u64 {
             return Err(Error::InvalidArgument("value too large"));
         }
-        self.writes.insert(key.to_vec(), Some(value.to_vec()));
         Ok(())
     }
 
@@ -961,8 +1105,20 @@ impl<D: Storage, L: Storage> WriteTx<'_, D, L> {
     /// The value of `key` as this transaction sees it.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         match self.writes.get(key) {
-            Some(change) => Ok(change.clone()),
+            Some(change) => change.as_ref().map(Data::to_vec).transpose(),
             None => self.store.get_at(key, self.snapshot()),
+        }
+    }
+
+    /// A reader that streams the value of `key` as this transaction sees
+    /// it: see [`ReadTx::get_reader`].
+    pub fn get_reader(&self, key: &[u8]) -> Result<Option<ValueReader<'_, D, L>>> {
+        match self.writes.get(key) {
+            // The transaction's own blobs are pinned, so they never move.
+            Some(change) => Ok(change
+                .clone()
+                .map(|data| ValueReader::new(self.store, key, None, Source::Data(data)))),
+            None => self.store.reader_at(key, self.snapshot()),
         }
     }
 
@@ -992,15 +1148,152 @@ impl<D: Storage, L: Storage> WriteTx<'_, D, L> {
     pub fn commit(mut self) -> Result<u64> {
         let snapshot = self.snapshot.take().expect("open until commit");
         let changes = std::mem::take(&mut self.writes).into_iter().collect();
-        self.store.commit(snapshot, changes)
+        let pins = std::mem::take(&mut self.pins);
+        self.store.commit(snapshot, changes, pins)
     }
 }
 
-impl<D: Storage, L: Storage> Drop for WriteTx<'_, D, L> {
+impl<D: Storage, L: Storage + 'static> Drop for WriteTx<'_, D, L> {
     fn drop(&mut self) {
         if let Some(snapshot) = self.snapshot.take() {
             self.store.end(snapshot);
         }
+        // Its blobs stay in the log, unreferenced, until the next reset.
+        self.store.log.unpin(std::mem::take(&mut self.pins));
+    }
+}
+
+/// Where a [`ValueReader`] reads from.
+enum Source<D: Storage> {
+    /// A version in the overlay, or a write transaction's own change.
+    Data(Data),
+    /// A value in the tree.
+    Tree(ValueCursor<D>),
+}
+
+impl<D: Storage> Source<D> {
+    fn len(&self) -> u64 {
+        match self {
+            Source::Data(d) => d.len(),
+            Source::Tree(c) => c.len(),
+        }
+    }
+}
+
+/// Streams one value, from [`ReadTx::get_reader`] or
+/// [`WriteTx::get_reader`]. Implements [`std::io::Read`].
+///
+/// It reads the value a piece at a time from wherever it is: memory, a blob
+/// in the log, or overflow pages. A checkpoint may move a blob out of the
+/// log while the reader is open; the reader then finds the value again at
+/// its snapshot and carries on from the same position. The whole value is
+/// checked against its checksum once it has been read to the end.
+pub struct ValueReader<'a, D: Storage, L: Storage + 'static> {
+    store: &'a Store<D, L>,
+    key: Key,
+    /// The snapshot to find the value in again if it moves, or `None` for a
+    /// write transaction's own value, which never moves.
+    snapshot: Option<u64>,
+    source: Source<D>,
+    len: u64,
+    pos: u64,
+    crc: crc32fast::Hasher,
+    expected_crc: Option<u32>,
+}
+
+impl<'a, D: Storage, L: Storage + 'static> ValueReader<'a, D, L> {
+    fn new(store: &'a Store<D, L>, key: &[u8], snapshot: Option<u64>, source: Source<D>) -> Self {
+        let expected_crc = match &source {
+            Source::Data(Data::Blob(b)) => b.checksum(),
+            _ => None,
+        };
+        ValueReader {
+            store,
+            key: key.to_vec(),
+            snapshot,
+            len: source.len(),
+            source,
+            pos: 0,
+            crc: crc32fast::Hasher::new(),
+            expected_crc,
+        }
+    }
+
+    /// The value's length in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bytes not read yet.
+    pub fn remaining(&self) -> u64 {
+        self.len - self.pos
+    }
+
+    /// Fills the start of `buf` and returns how many bytes it read: 0 only
+    /// at the end of the value, or for an empty `buf`.
+    pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let result = match &mut self.source {
+                Source::Data(Data::Inline(v)) => {
+                    let at = self.pos as usize;
+                    let n = buf.len().min(v.len() - at);
+                    buf[..n].copy_from_slice(&v[at..at + n]);
+                    Ok(n)
+                }
+                Source::Data(Data::Blob(b)) => {
+                    let n = (buf.len() as u64)
+                        .min(self.len - self.pos)
+                        .min(READ_CHUNK as u64);
+                    b.read_at(self.pos, &mut buf[..n as usize])
+                        .map(|_| n as usize)
+                }
+                Source::Tree(c) => c.read_at(self.pos, buf),
+            };
+            match result {
+                Ok(0) => return Err(Error::Corrupt("a value ended before its length".into())),
+                Ok(n) => {
+                    self.crc.update(&buf[..n]);
+                    self.pos += n as u64;
+                    if self.pos == self.len
+                        && let Some(want) = self.expected_crc
+                        && self.crc.clone().finalize() != want
+                    {
+                        return Err(Error::Corrupt("checksum mismatch in a large value".into()));
+                    }
+                    return Ok(n);
+                }
+                Err(Error::Stale) => {
+                    // A checkpoint moved the value: find it again.
+                    let snapshot = self.snapshot.ok_or(Error::Stale)?;
+                    let source = retry_stale(|| self.store.locate_at(&self.key, snapshot))?;
+                    match source {
+                        Some(source) if source.len() == self.len => self.source = source,
+                        _ => {
+                            return Err(Error::Corrupt(
+                                "a value changed within its snapshot".into(),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<D: Storage, L: Storage + 'static> std::io::Read for ValueReader<'_, D, L> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_some(buf).map_err(|e| match e {
+            Error::Io(e) => e,
+            e => std::io::Error::other(e),
+        })
     }
 }
 
@@ -1031,7 +1324,7 @@ mod tests {
         Store::open(db, log, options).unwrap()
     }
 
-    fn put<D: Storage, L: Storage>(s: &Store<D, L>, k: &[u8], v: &[u8]) -> u64 {
+    fn put<D: Storage, L: Storage + 'static>(s: &Store<D, L>, k: &[u8], v: &[u8]) -> u64 {
         let mut tx = s.write().unwrap();
         tx.put(k, v).unwrap();
         tx.commit().unwrap()
@@ -1344,6 +1637,133 @@ mod tests {
 
     fn k(i: u32) -> Vec<u8> {
         format!("key/{i:05}").into_bytes()
+    }
+
+    fn blob_options() -> Options {
+        Options {
+            blob_threshold: 100,
+            ..options()
+        }
+    }
+
+    fn pattern(n: usize, seed: u8) -> Vec<u8> {
+        (0..n).map(|i| (i as u8).wrapping_mul(7) ^ seed).collect()
+    }
+
+    fn read_all<R: std::io::Read>(mut r: R) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn large_values_go_to_the_log_once_and_stream_back() {
+        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let big = pattern(300_000, 1);
+        let mut tx = s.write().unwrap();
+        let before = s.log.records_len();
+        tx.put(b"a", &big).unwrap();
+        assert!(
+            s.log.records_len() >= before + big.len() as u64,
+            "put writes the value to the log"
+        );
+        tx.put_from(b"b", 5000, std::io::Cursor::new(pattern(5000, 2)))
+            .unwrap();
+        tx.put_from(b"small", 3, &b"abc"[..]).unwrap();
+        assert!(
+            tx.put_from(b"c", 5000, &[0u8; 10][..]).is_err(),
+            "reader ended early"
+        );
+        assert_eq!(tx.get(b"a").unwrap(), Some(big.clone()));
+        assert_eq!(
+            read_all(tx.get_reader(b"b").unwrap().unwrap()),
+            pattern(5000, 2)
+        );
+        let logged = s.log.records_len();
+        tx.commit().unwrap();
+        assert!(
+            s.log.records_len() - logged < 200,
+            "the commit record refers to the values"
+        );
+
+        let r = s.read().unwrap();
+        let mut reader = r.get_reader(b"a").unwrap().unwrap();
+        assert_eq!(reader.len(), big.len() as u64);
+        assert_eq!(read_all(&mut reader), big);
+        assert_eq!(r.get(b"small").unwrap(), Some(b"abc".to_vec()));
+        assert!(r.get_reader(b"missing").unwrap().is_none());
+        drop(r);
+
+        // Replayed from the log after a crash, then from pages.
+        let s = reopen(&s, blob_options());
+        assert_eq!(s.get(b"a").unwrap(), Some(big.clone()));
+        let r = s.read().unwrap();
+        assert_eq!(read_all(r.get_reader(b"a").unwrap().unwrap()), big);
+        assert_eq!(
+            read_all(r.get_reader(b"b").unwrap().unwrap()),
+            pattern(5000, 2)
+        );
+        drop(r);
+        s.tree().check().unwrap();
+    }
+
+    #[test]
+    fn a_value_reader_survives_a_checkpoint_that_moves_its_value() {
+        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let big = pattern(200_000, 3);
+        put(&s, b"k", &big);
+        let r = s.read().unwrap();
+        let mut reader = r.get_reader(b"k").unwrap().unwrap();
+        let mut head = vec![0u8; 70_000];
+        std::io::Read::read_exact(&mut reader, &mut head).unwrap();
+        // The snapshot is of the last commit, so it does not hold back the
+        // checkpoint, which copies the value to pages and resets the log.
+        assert!(s.checkpoint().unwrap());
+        assert_eq!(s.log.records_len(), 0);
+        // The log's bytes are gone; the reader finds the value in the tree.
+        head.extend(read_all(&mut reader));
+        assert_eq!(head, big);
+        assert_eq!(r.get(b"k").unwrap(), Some(big.clone()));
+        drop(r);
+
+        // A tree published before the checkpoint still refers to the log:
+        // reads through the store look again.
+        let mut tx = s.write().unwrap();
+        tx.put(b"k", &pattern(150_000, 4)).unwrap();
+        tx.commit().unwrap();
+        for i in 0..FOLD_BATCH as u32 {
+            put(&s, &k(i), b"x"); // fold the value into the tree
+        }
+        assert!(s.unfolded_txns() < FOLD_BATCH);
+        let held = s.view();
+        assert!(s.checkpoint().unwrap());
+        assert!(matches!(held.get(b"k"), Err(Error::Stale)));
+        assert_eq!(s.get(b"k").unwrap(), Some(pattern(150_000, 4)));
+        let all = s
+            .range(Bound::Included(b"k"), Bound::Included(b"k"))
+            .unwrap();
+        assert_eq!(all, vec![(b"k".to_vec(), pattern(150_000, 4))]);
+    }
+
+    #[test]
+    fn open_transactions_with_blobs_postpone_log_resets() {
+        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        put(&s, b"a", b"1");
+        let mut pending = s.write().unwrap();
+        pending.put(b"big", &pattern(1000, 5)).unwrap();
+        assert!(!s.checkpoint().unwrap(), "the reset would discard its blob");
+        put(&s, b"b", b"2"); // other commits go on
+        assert!(!s.checkpoint().unwrap());
+        drop(pending);
+        assert!(s.checkpoint().unwrap());
+
+        let mut tx = s.write().unwrap();
+        tx.put(b"big", &pattern(1000, 6)).unwrap();
+        tx.commit().unwrap();
+        assert!(s.checkpoint().unwrap(), "committing unpins");
+        assert_eq!(s.get(b"big").unwrap(), Some(pattern(1000, 6)));
+        let s = reopen(&s, blob_options());
+        assert_eq!(s.get(b"big").unwrap(), Some(pattern(1000, 6)));
     }
 
     #[test]

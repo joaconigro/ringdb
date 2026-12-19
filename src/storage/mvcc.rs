@@ -27,10 +27,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 
+use crate::storage::blob::Data;
 use crate::storage::log::Change;
 
 type Key = Vec<u8>;
-type Val = Vec<u8>;
+/// Large values are blobs in the log, so the overlay holds only a handle.
+type Val = Data;
 
 /// Committed versions not yet folded into the tree.
 #[derive(Debug, Default)]
@@ -213,7 +215,11 @@ mod tests {
     use super::*;
 
     fn put(k: &str, v: &str) -> Change {
-        (k.as_bytes().to_vec(), Some(v.as_bytes().to_vec()))
+        (k.as_bytes().to_vec(), Some(d(v)))
+    }
+
+    fn d(v: &str) -> Data {
+        Data::Inline(v.as_bytes().to_vec())
     }
 
     fn del(k: &str) -> Change {
@@ -231,9 +237,9 @@ mod tests {
             None,
             "older than the overlay: the tree decides"
         );
-        assert_eq!(v.read(b"a", 5), Some(Some(b"5".to_vec())));
+        assert_eq!(v.read(b"a", 5), Some(Some(d("5"))));
         assert_eq!(v.read(b"a", 8), Some(None), "deleted at 7");
-        assert_eq!(v.read(b"a", 100), Some(Some(b"9".to_vec())));
+        assert_eq!(v.read(b"a", 100), Some(Some(d("9"))));
         assert_eq!(v.read(b"zz", 100), None);
         assert_eq!(v.newest_txn(b"a"), Some(9));
         assert_eq!(v.newest_txn(b"b"), Some(7));
@@ -242,13 +248,13 @@ mod tests {
         assert_eq!(at(4), vec![]);
         assert_eq!(
             at(7),
-            vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(b"7".to_vec()))]
+            vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(d("7")))]
         );
         // The limit counts visible keys only, and reports truncation.
         let (first, more) = v.range(Bound::Unbounded, Bound::Unbounded, 7, 1);
         assert_eq!((first, more), (vec![(b"a".to_vec(), None)], true));
         let (rest, more) = v.range(Bound::Excluded(b"a"), Bound::Unbounded, 7, 1);
-        assert_eq!(rest, vec![(b"b".to_vec(), Some(b"7".to_vec()))]);
+        assert_eq!(rest, vec![(b"b".to_vec(), Some(d("7")))]);
         assert!(more, "may be a false positive, never a false negative");
         assert_eq!(
             v.range(Bound::Excluded(b"b"), Bound::Unbounded, 7, 1),

@@ -207,6 +207,41 @@ own has no snapshot to look its target up in.
     stale bytes from earlier generations or torn batches are never replayed.
   - The pager header stores a random database id, which the log also
     records, so a log from another database is refused.
+- **Large values stream** (`src/storage/blob.rs`, `src/storage/log.rs`):
+  a value over 64 KiB (`Options::blob_threshold`) is written to the log as
+  soon as it is put, in a **blob record** of its own, straight from the
+  caller's slice or reader (`WriteTx::put_from` takes any `io::Read`). From
+  then on every layer holds a `Blob`, a shared handle that reads the bytes
+  where they are: the transaction, the commit record (which stores only the
+  blob's offset, length and CRC), the version overlay, the tree's changed
+  nodes, and recovery's replay. A checkpoint copies each blob into overflow
+  pages a page at a time. `ReadTx::get_reader` returns a `ValueReader`
+  (an `io::Read`) that streams a value from memory, the log or overflow
+  pages, and checks it against its CRC at the end. A 64 MiB value written,
+  recovered, checkpointed and read back that way peaks at about 1 MiB of
+  heap (`tests/large_values.rs`), where it used to be copied four times on
+  the way in. Range iterators and `get` still return whole values.
+  - A blob record is reserved under the log's lock, and its bytes are
+    written without it, so a large value does not hold up other commits.
+    Later appends skip the reserved space.
+  - Recovery skips blob records and checks each blob when it replays the
+    transaction that refers to it. A blob that fails its CRC ends the log
+    there, like a torn record: a sync covers the blob written before its
+    transaction, so that transaction was never synced.
+  - A blob is **pinned** from `put` until its transaction commits or is
+    dropped, and a log reset waits for no pins, since it would discard the
+    blob: an open transaction holding a large value postpones checkpoints,
+    as an open snapshot does. Blobs of dropped transactions stay in the log
+    until the next reset.
+  - A reset moves every committed blob, since the checkpoint before it
+    copied them into pages. A blob read checks the log's generation under a
+    lock held for one 1 MiB chunk at a time, and a stale one fails with an
+    internal `Stale` error. The store then looks the value up again: the
+    checkpoint published the tree that holds it in pages before it reset
+    the log. An open `ValueReader` does the same and carries on from where
+    it was.
+  - The log format is version 2. Version 1 logs are still read, and the
+    reset after recovery upgrades them.
 - **Range reads stream** in chunks: one leaf's key range at a time from the
   tree, merged with at most 256 keys from the version overlay. A chunk
   takes the locks briefly and the next one seeks from where it ended, so an
@@ -338,6 +373,12 @@ own has no snapshot to look its target up in.
   (`FileStorage::open`). Later, shared readers across processes.
 - Rust's memory safety covers most of the remaining surface. Logic bugs are
   found with fuzzing, property tests and deterministic simulation.
+- **Damaged files fail cleanly.** A file whose checksums match but whose
+  contents are wrong (a bug, or tampering) must produce an error, never a
+  panic, a hang or an unbounded allocation. The fuzz targets in `fuzz/`
+  feed whole database files, logs, node pages and log records, recomputing
+  the checksums so the fuzzer reaches the structure behind them. Tree
+  descents stop at 64 levels, so a cycle of child links is an error.
 
 ## Prior art
 
@@ -349,7 +390,8 @@ multi-writer MVCC, and a single portable file.
 ## Risks
 
 - SQLite is extremely well optimized. Beating it takes careful benchmarking,
-  not just good architecture.
+  not just good architecture. `benches/compare.rs` runs the same workloads
+  on RingDB, SQLite and redb; see `docs/BENCHMARKS.md`.
 - Correctness is the long tail. Crash recovery and concurrent writes need
   simulation and fuzz testing from day one.
 

@@ -1,6 +1,7 @@
 //! Storage core (milestone M1).
 //!
 //! - `vfs`: byte-level backends (file, memory).
+//! - `blob`: large values passed around by reference.
 //! - `faulty`: a fault-injecting backend for crash and error tests.
 //! - `cache`: page cache with CLOCK eviction.
 //! - `format`: single-file layout: versioned header, fixed-size pages, checksums.
@@ -8,15 +9,19 @@
 //! - `store`: transactions over the tree and the log, with recovery.
 //! - `betree`: the Bε-tree (B-tree shape, buffered writes in internal nodes).
 //! - `mvcc`: version overlay and snapshot registry for concurrent transactions.
+//! - `fuzzing`: entry points for the fuzz targets.
 //!
 //! The storage layer only sees ordered byte keys (from `Path::encode`) and
 //! byte values (from `Value::encode`). It knows nothing about paths, links or
 //! indexes.
 
 pub mod betree;
+pub mod blob;
 pub mod cache;
 pub mod faulty;
 pub mod format;
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod log;
 pub mod mvcc;
 pub mod store;

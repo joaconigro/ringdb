@@ -8,9 +8,16 @@ rust-version = "1.89"  # File::try_lock
 crc32fast = "1"
 
 [dev-dependencies]
+criterion = "0.8"
 proptest = "1"
+redb = "5"
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Optimize dependencies (crc32fast, proptest) even in debug builds: the crash
 # sweeps checksum millions of pages. Our own code stays unoptimized.
 [profile.dev.package."*"]
 opt-level = 3
+
+[[bench]]
+name = "compare"
+harness = false

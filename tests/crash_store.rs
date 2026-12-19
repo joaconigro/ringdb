@@ -23,6 +23,8 @@ fn options(durability: Durability) -> Options {
         // Small, so the workload checkpoints several times.
         checkpoint_bytes: 1500,
         page_size: MIN_PAGE_SIZE,
+        // Low, so the large values below are blob records in the log.
+        blob_threshold: 150,
         ..Options::default()
     }
 }
@@ -34,14 +36,21 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The changes of transaction `n`: one to six puts or deletes.
+/// The changes of transaction `n`: one to six puts or deletes. One value
+/// in seven is large: a blob in the log, then overflow pages.
 fn changes(n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let r = mix(n);
     (0..1 + r % 6)
         .map(|i| {
             let r = mix(n << 8 | i);
             let key = format!("users/{}/field", r % 300).into_bytes();
-            let value = (!r.is_multiple_of(5)).then(|| vec![n as u8; (r >> 20) as usize % 50]);
+            let len = if r.is_multiple_of(7) {
+                200 + (r >> 20) as usize % 1200
+            } else {
+                (r >> 20) as usize % 50
+            };
+            let value = (!r.is_multiple_of(5))
+                .then(|| (0..len).map(|j| (n as u8).wrapping_add(j as u8)).collect());
             (key, value)
         })
         .collect()
@@ -79,13 +88,15 @@ fn workload(db: &FaultyStorage, log: &Arc<FaultyStorage>, durability: Durability
         run.models.push(model);
         run.attempted = n;
         let Ok(mut tx) = store.write() else { break };
+        // A large value is written to the log by `put`, which can fail too.
+        let mut failed = false;
         for (k, v) in changes(n) {
             match v {
-                Some(v) => tx.put(&k, &v).unwrap(),
+                Some(v) => failed |= tx.put(&k, &v).is_err(),
                 None => tx.delete(&k),
             }
         }
-        if tx.commit().is_err() {
+        if failed || tx.commit().is_err() {
             break;
         }
         run.acked = n;

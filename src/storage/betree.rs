@@ -108,6 +108,7 @@ use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
+use crate::storage::blob::{Blob, Data};
 use crate::storage::cache::{CacheStats, ClockCache};
 use crate::storage::format::{PageId, PageIo, Pager, UNIT_SIZE, UnitRun};
 use crate::storage::vfs::Storage;
@@ -124,9 +125,10 @@ enum Stored {
     Inline(Val),
     /// A value stored outside the node.
     Overflow(OutRef),
-    /// A large value written since the last commit, which will write it to
-    /// overflow pages.
-    Big(Arc<Val>),
+    /// A large value written since the last commit, which will copy it to
+    /// overflow pages. Until then it is read from where it is: memory, or a
+    /// blob record in the store's log.
+    Big(Blob),
 }
 
 /// Where a value stored outside its node is: `len / C` overflow pages chained
@@ -438,6 +440,15 @@ impl Node {
     }
 }
 
+/// Decodes a node page, for fuzzing: never panics, and a node that decodes
+/// encodes back to a page that decodes to the same node.
+pub(crate) fn fuzz_node(page: &[u8]) {
+    if let Ok(node) = Node::decode(1, page) {
+        let again = Node::decode(1, &node.encode()).expect("an encoded node decodes");
+        assert_eq!(again, node, "a node survives encoding");
+    }
+}
+
 fn strictly_sorted<'a>(keys: impl Iterator<Item = &'a Key>) -> bool {
     let mut prev: Option<&Key> = None;
     keys.into_iter()
@@ -473,6 +484,9 @@ impl<'a> Reader<'a> {
             return Ok(Stored::Inline(self.bytes(vl as usize)?.to_vec()));
         }
         let len = u32::from_le_bytes(self.bytes(4)?.try_into().unwrap());
+        if len as usize > MAX_VALUE_LEN {
+            return Err(Error::Corrupt(format!("overflow value of {len} bytes")));
+        }
         let first = self.u64()?;
         let mut run = || -> Result<Option<UnitRun>> {
             let page = self.u64()?;
@@ -663,6 +677,11 @@ pub(crate) fn as_slice(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     b.as_ref().map(|v| v.as_slice())
 }
 
+/// The deepest a tree may be. A tree whose nodes each have two children at
+/// least reaches 64 levels only past 2^63 entries, so a deeper one has a
+/// cycle.
+pub const MAX_DEPTH: usize = 64;
+
 /// Pages the cache holds unless [`BeTree::set_cache_capacity`] says otherwise.
 pub const DEFAULT_CACHE_PAGES: usize = 1024;
 
@@ -771,12 +790,7 @@ impl<S: Storage> Shared<S> {
     fn read_chain(&self, r: &OutRef, data: bool) -> Result<(Val, Vec<PageId>)> {
         let len = r.len as usize;
         let cap = self.overflow_capacity();
-        let (count, tail_len) = self.split(len);
-        if (count > 0) != (r.first != 0) || (tail_len > 0) != r.tail.is_some() {
-            return Err(Error::Corrupt(format!(
-                "reference to a {len}-byte value has the wrong parts"
-            )));
-        }
+        let (count, _) = self.check_parts(r)?;
         let mut out = Vec::with_capacity(if data { len } else { 0 });
         let mut pages = Vec::with_capacity(count);
         let mut id = r.first;
@@ -795,6 +809,22 @@ impl<S: Storage> Shared<S> {
             }
             id = next;
         }
+        if data && let Some(t) = r.tail {
+            out.extend(self.read_tail(r, &t)?);
+        }
+        Ok((out, pages))
+    }
+
+    /// Checks that a reference has the parts its length calls for, and
+    /// returns its overflow page count and tail length.
+    fn check_parts(&self, r: &OutRef) -> Result<(usize, usize)> {
+        let len = r.len as usize;
+        let (count, tail_len) = self.split(len);
+        if (count > 0) != (r.first != 0) || (tail_len > 0) != r.tail.is_some() {
+            return Err(Error::Corrupt(format!(
+                "reference to a {len}-byte value has the wrong parts"
+            )));
+        }
         if let Some(t) = r.tail {
             let units: u32 = t.runs().map(|run| run.units).sum();
             if units as usize != tail_len.div_ceil(UNIT_SIZE)
@@ -805,44 +835,55 @@ impl<S: Storage> Shared<S> {
                     "tail of a {len}-byte value has the wrong units"
                 )));
             }
-            if data {
-                let start = out.len();
-                for run in t.runs() {
-                    let want = (run.units as usize * UNIT_SIZE).min(len - out.len());
-                    out.extend(self.io.read_units(run.page, run.unit, want)?);
-                }
-                if tail_crc(t.runs(), &out[start..]) != t.crc {
-                    return Err(Error::Corrupt(format!(
-                        "checksum mismatch in the units of page {}",
-                        t.first.page
-                    )));
-                }
-            }
         }
-        Ok((out, pages))
+        Ok((count, tail_len))
+    }
+
+    /// Reads a value's tail and verifies its checksum.
+    fn read_tail(&self, r: &OutRef, t: &Tail) -> Result<Vec<u8>> {
+        let (_, tail_len) = self.split(r.len as usize);
+        let mut out = Vec::with_capacity(tail_len);
+        for run in t.runs() {
+            let want = (run.units as usize * UNIT_SIZE).min(tail_len - out.len());
+            out.extend(self.io.read_units(run.page, run.unit, want)?);
+        }
+        if tail_crc(t.runs(), &out) != t.crc {
+            return Err(Error::Corrupt(format!(
+                "checksum mismatch in the units of page {}",
+                t.first.page
+            )));
+        }
+        Ok(out)
     }
 
     fn resolve(&self, v: &Stored) -> Result<Val> {
         match v {
             Stored::Inline(v) => Ok(v.clone()),
-            Stored::Big(v) => Ok(v.to_vec()),
+            Stored::Big(v) => v.to_vec(),
             Stored::Overflow(r) => Ok(self.read_chain(r, true)?.0),
         }
     }
 
     fn get(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.locate(root, key)?
+            .map(|v| self.resolve(&v))
+            .transpose()
+    }
+
+    /// The value stored under `key`, as its node holds it.
+    fn locate(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<Stored>> {
         let Some(root) = root else {
             return Ok(None);
         };
         let mut node = self.load(root)?;
+        let mut depth = 1;
         loop {
             let next = match &*node {
                 Node::Leaf { entries } => {
-                    return entries
+                    return Ok(entries
                         .binary_search_by(|(k, _)| k.as_slice().cmp(key))
                         .ok()
-                        .map(|i| self.resolve(&entries[i].1))
-                        .transpose();
+                        .map(|i| entries[i].1.clone()));
                 }
                 Node::Internal {
                     pivots,
@@ -850,12 +891,13 @@ impl<S: Storage> Shared<S> {
                     buffer,
                 } => {
                     if let Ok(i) = buffer.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                        return match &buffer[i].1 {
-                            Msg::Put(v) => self.resolve(v).map(Some),
-                            Msg::Delete => Ok(None),
-                        };
+                        return Ok(match &buffer[i].1 {
+                            Msg::Put(v) => Some(v.clone()),
+                            Msg::Delete => None,
+                        });
                     }
-                    self.load(&children[pivots.partition_point(|p| p.as_slice() <= key)])?
+                    let i = pivots.partition_point(|p| p.as_slice() <= key);
+                    self.descend(&children[i], &mut depth)?
                 }
             };
             node = next;
@@ -910,6 +952,7 @@ impl<S: Storage> Shared<S> {
     fn leaf_upper_bound(&self, root: &Child, start: Bound<&[u8]>) -> Result<Option<Key>> {
         let mut hi = None;
         let mut node = self.load(root)?;
+        let mut depth = 1;
         loop {
             let next = {
                 let Node::Internal {
@@ -930,7 +973,7 @@ impl<S: Storage> Shared<S> {
                 if let Some(p) = pivots.get(i) {
                     hi = Some(p.clone());
                 }
-                self.load(&children[i])?
+                self.descend(&children[i], &mut depth)?
             };
             node = next;
         }
@@ -993,6 +1036,7 @@ impl<S: Storage> Shared<S> {
     fn leaf_lower_bound(&self, root: &Child, end: Bound<&[u8]>) -> Result<Option<Key>> {
         let mut lo = None;
         let mut node = self.load(root)?;
+        let mut depth = 1;
         loop {
             let next = {
                 let Node::Internal {
@@ -1011,10 +1055,23 @@ impl<S: Storage> Shared<S> {
                 if i > 0 {
                     lo = Some(pivots[i - 1].clone());
                 }
-                self.load(&children[i])?
+                self.descend(&children[i], &mut depth)?
             };
             node = next;
         }
+    }
+
+    /// Loads the child one level below `depth`, and counts the level. A
+    /// damaged tree could link a node back to an ancestor, so descents stop
+    /// at [`MAX_DEPTH`].
+    fn descend(&self, child: &Child, depth: &mut usize) -> Result<Arc<Node>> {
+        *depth += 1;
+        if *depth > MAX_DEPTH {
+            return Err(Error::Corrupt(format!(
+                "tree is deeper than {MAX_DEPTH} levels: a cycle?"
+            )));
+        }
+        self.load(child)
     }
 
     fn collect(
@@ -1023,8 +1080,19 @@ impl<S: Storage> Shared<S> {
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
     ) -> Result<Vec<(Key, Stored)>> {
+        self.collect_below(child, start, end, 0)
+    }
+
+    /// Collects the subtree at `child`, which is one level below `depth`.
+    fn collect_below(
+        &self,
+        child: &Child,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        mut depth: usize,
+    ) -> Result<Vec<(Key, Stored)>> {
         let in_range = |k: &[u8]| after_start(k, start) && before_end(k, end);
-        let node = self.load(child)?;
+        let node = self.descend(child, &mut depth)?;
         match &*node {
             Node::Leaf { entries } => Ok(entries
                 .iter()
@@ -1042,7 +1110,7 @@ impl<S: Storage> Shared<S> {
                     let below_start = pivots.get(i).is_some_and(|hi| ends_before(hi, start));
                     let above_end = i > 0 && !before_end(&pivots[i - 1], end);
                     if !below_start && !above_end {
-                        out.extend(self.collect(child, start, end)?);
+                        out.extend(self.collect_below(child, start, end, depth)?);
                     }
                 }
                 let msgs = buffer
@@ -1073,6 +1141,26 @@ impl<S: Storage> TreeSnapshot<S> {
         self.shared.get(&self.root, key)
     }
 
+    /// A cursor that reads the value stored under `key` a piece at a time,
+    /// so a large value is never read into memory whole. It keeps the
+    /// snapshot, and with it the value's pages, alive.
+    pub fn value(self: &Arc<Self>, key: &[u8]) -> Result<Option<ValueCursor<S>>> {
+        let Some(value) = self.shared.locate(&self.root, key)? else {
+            return Ok(None);
+        };
+        if let Stored::Overflow(r) = &value {
+            self.shared.check_parts(r)?;
+        }
+        Ok(Some(ValueCursor {
+            snapshot: self.clone(),
+            value,
+            piece_start: 0,
+            piece: Vec::new(),
+            next_page: 0,
+            next_index: 0,
+        }))
+    }
+
     /// Every `(key, value)` pair with a key within the bounds, in key order.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.iter(start, end).collect()
@@ -1096,6 +1184,108 @@ impl<S: Storage> TreeSnapshot<S> {
     /// See [`BeTree::range_chunk_rev`].
     pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
         self.shared.range_chunk_rev(&self.root, start, end)
+    }
+}
+
+/// Reads one value of a snapshot a piece at a time: see
+/// [`TreeSnapshot::value`]. A value in overflow pages is read a page at a
+/// time, best in order: reading backwards walks the chain from its start.
+pub struct ValueCursor<S: Storage> {
+    snapshot: Arc<TreeSnapshot<S>>,
+    value: Stored,
+    /// For a value in overflow pages, the loaded piece (a page's data or
+    /// the tail) and where it starts in the value.
+    piece_start: usize,
+    piece: Vec<u8>,
+    /// The overflow page the chain continues with, and its index.
+    next_page: PageId,
+    next_index: usize,
+}
+
+impl<S: Storage> ValueCursor<S> {
+    pub fn len(&self) -> u64 {
+        match &self.value {
+            Stored::Inline(v) => v.len() as u64,
+            Stored::Big(b) => b.len(),
+            Stored::Overflow(r) => r.len as u64,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fills the start of `buf` with the value's bytes from `pos`, and
+    /// returns how many. Returns 0 only at the end of the value, or for an
+    /// empty `buf`.
+    pub fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> Result<usize> {
+        let len = self.len();
+        if pos >= len || buf.is_empty() {
+            return Ok(0);
+        }
+        let pos = pos as usize; // below the length, so it fits
+        match &self.value {
+            Stored::Inline(v) => {
+                let n = buf.len().min(v.len() - pos);
+                buf[..n].copy_from_slice(&v[pos..pos + n]);
+                Ok(n)
+            }
+            Stored::Big(b) => {
+                let n = buf
+                    .len()
+                    .min(len as usize - pos)
+                    .min(crate::storage::blob::READ_CHUNK);
+                b.read_at(pos as u64, &mut buf[..n])?;
+                Ok(n)
+            }
+            Stored::Overflow(_) => {
+                if !(self.piece_start..self.piece_start + self.piece.len()).contains(&pos) {
+                    self.load_piece(pos)?;
+                }
+                let at = pos - self.piece_start;
+                let n = buf.len().min(self.piece.len() - at);
+                buf[..n].copy_from_slice(&self.piece[at..at + n]);
+                Ok(n)
+            }
+        }
+    }
+
+    /// Loads the overflow page or tail that holds byte `pos`.
+    fn load_piece(&mut self, pos: usize) -> Result<()> {
+        let Stored::Overflow(r) = &self.value else {
+            unreachable!("only values in overflow pages have pieces");
+        };
+        let shared = &self.snapshot.shared;
+        let cap = shared.overflow_capacity();
+        let (count, _) = shared.split(r.len as usize);
+        let index = pos / cap;
+        if index >= count {
+            let t = r.tail.expect("checked when the cursor was made");
+            self.piece = shared.read_tail(r, &t)?;
+            self.piece_start = count * cap;
+            return Ok(());
+        }
+        if index < self.next_index || self.next_index == 0 {
+            self.next_page = r.first;
+            self.next_index = 0;
+        }
+        loop {
+            let id = self.next_page;
+            let page = shared.io.read_page(id)?;
+            let next = u64::from_le_bytes(page[..8].try_into().unwrap());
+            if (self.next_index + 1 == count) != (next == 0) {
+                return Err(Error::Corrupt(format!(
+                    "overflow page {id}: chain length disagrees with value length"
+                )));
+            }
+            self.next_page = next;
+            self.next_index += 1;
+            if self.next_index == index + 1 {
+                self.piece = page[OVERFLOW_HEADER..OVERFLOW_HEADER + cap].to_vec();
+                self.piece_start = index * cap;
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -1232,20 +1422,40 @@ impl<S: Storage> BeTree<S> {
     }
 
     /// Writes a large value outside the tree: whole overflow pages, then
-    /// the rest in units.
-    fn write_chain(&mut self, value: &[u8]) -> Result<Stored> {
-        let (count, tail_len) = self.shared.split(value.len());
+    /// the rest in units. Reads it a page at a time, so a value read from
+    /// the log is never held in memory whole, and checks it against its
+    /// checksum, if it has one.
+    fn write_chain(&mut self, value: &Blob) -> Result<Stored> {
+        let len = usize::try_from(value.len())
+            .ok()
+            .filter(|&n| n <= MAX_VALUE_LEN)
+            .ok_or(Error::InvalidArgument("value too large"))?;
+        let (count, tail_len) = self.shared.split(len);
         let cap = self.overflow_capacity();
-        let (full, rest) = value.split_at(count * cap);
+        let mut crc = crc32fast::Hasher::new();
         let ids: Vec<PageId> = (0..count).map(|_| self.pager.allocate()).collect();
-        let mut page = Vec::with_capacity(self.payload());
-        for (i, chunk) in full.chunks(cap).enumerate() {
-            page.clear();
-            page.extend(ids.get(i + 1).copied().unwrap_or(0).to_le_bytes());
-            page.extend_from_slice(chunk);
-            self.pager.write_page(ids[i], &page)?;
+        // Read whole pages' worth in chunks of about 1 MiB: one read per
+        // page would cost a system call each for a value in the log.
+        let per_read = (crate::storage::blob::READ_CHUNK / cap).max(1);
+        let mut chunk = Vec::new();
+        let mut page = vec![0u8; OVERFLOW_HEADER + cap];
+        for first in (0..count).step_by(per_read) {
+            let pages = per_read.min(count - first);
+            chunk.resize(pages * cap, 0);
+            value.read_at((first * cap) as u64, &mut chunk)?;
+            crc.update(&chunk);
+            for (j, data) in chunk.chunks(cap).enumerate() {
+                let i = first + j;
+                page[..OVERFLOW_HEADER]
+                    .copy_from_slice(&ids.get(i + 1).copied().unwrap_or(0).to_le_bytes());
+                page[OVERFLOW_HEADER..].copy_from_slice(data);
+                self.pager.write_page(ids[i], &page)?;
+            }
         }
         let tail = if tail_len > 0 {
+            let mut rest = vec![0u8; tail_len];
+            value.read_at((count * cap) as u64, &mut rest)?;
+            crc.update(&rest);
             let runs = self
                 .pager
                 .allocate_units(tail_len.div_ceil(UNIT_SIZE) as u32);
@@ -1258,13 +1468,16 @@ impl<S: Storage> BeTree<S> {
             Some(Tail {
                 first: runs[0],
                 second: runs.get(1).copied(),
-                crc: tail_crc(runs.iter().copied(), rest),
+                crc: tail_crc(runs.iter().copied(), &rest),
             })
         } else {
             None
         };
+        if value.checksum().is_some_and(|want| want != crc.finalize()) {
+            return Err(Error::Corrupt("checksum mismatch in a large value".into()));
+        }
         Ok(Stored::Overflow(OutRef {
-            len: value.len().try_into().expect("bounded by MAX_VALUE_LEN"),
+            len: len as u32,
             first: ids.first().copied().unwrap_or(0),
             tail,
         }))
@@ -1341,7 +1554,7 @@ impl<S: Storage> BeTree<S> {
         let stored = if key.len() + value.len() <= self.max_inline_len() {
             Stored::Inline(value.to_vec())
         } else {
-            Stored::Big(Arc::new(value.to_vec()))
+            Stored::Big(Blob::from_vec(value.to_vec()))
         };
         self.write(vec![(key.to_vec(), Msg::Put(stored))])
     }
@@ -1358,9 +1571,13 @@ impl<S: Storage> BeTree<S> {
     /// tree, which is much cheaper than a call for each: every node on the
     /// way is rebuilt once per batch, not once per change. A later change to
     /// a key wins over an earlier one. Nothing changes if any is invalid.
-    pub fn write_batch(&mut self, changes: Vec<(Key, Option<Val>)>) -> Result<()> {
+    ///
+    /// Values may be bytes or [`Data`]. A blob is not read here: it is read,
+    /// a page at a time, by the commit that writes it to overflow pages.
+    pub fn write_batch<V: Into<Data>>(&mut self, changes: Vec<(Key, Option<V>)>) -> Result<()> {
         let mut msgs = Vec::with_capacity(changes.len());
         for (key, value) in changes {
+            let value = value.map(Into::into);
             let msg = match value {
                 // Such a key cannot be stored, so there is nothing to delete.
                 None if key.len() > self.max_key_len() => continue,
@@ -1368,13 +1585,14 @@ impl<S: Storage> BeTree<S> {
                 Some(_) if key.len() > self.max_key_len() => {
                     return Err(Error::InvalidArgument("key too long"));
                 }
-                Some(v) if v.len() > MAX_VALUE_LEN => {
+                Some(v) if v.len() > MAX_VALUE_LEN as u64 => {
                     return Err(Error::InvalidArgument("value too large"));
                 }
-                Some(v) if key.len() + v.len() <= self.max_inline_len() => {
-                    Msg::Put(Stored::Inline(v))
+                Some(v) if key.len() as u64 + v.len() <= self.max_inline_len() as u64 => {
+                    Msg::Put(Stored::Inline(v.into_vec()?))
                 }
-                Some(v) => Msg::Put(Stored::Big(Arc::new(v))),
+                Some(Data::Inline(v)) => Msg::Put(Stored::Big(Blob::from_vec(v))),
+                Some(Data::Blob(b)) => Msg::Put(Stored::Big(b)),
             };
             msgs.push((key, msg));
         }
@@ -1897,7 +2115,9 @@ impl<S: Storage> BeTree<S> {
                 }
             }
             Stored::Big(v) => {
-                if k.len() + v.len() <= self.max_inline_len() || v.len() > MAX_VALUE_LEN {
+                if (k.len() as u64 + v.len()) <= self.max_inline_len() as u64
+                    || v.len() > MAX_VALUE_LEN as u64
+                {
                     return bad(format!("large value of {} bytes", v.len()));
                 }
                 stats.overflow_values += 1;
@@ -2341,7 +2561,8 @@ mod tests {
         assert_eq!(t.get(&key(3)).unwrap(), Some(b"b".to_vec()));
         assert_eq!(t.get(&key(4)).unwrap(), Some(big));
         assert_eq!(t.get(&key(5)).unwrap(), None);
-        t.write_batch(Vec::new()).unwrap();
+        t.write_batch(Vec::<(Vec<u8>, Option<Vec<u8>>)>::new())
+            .unwrap();
         t.commit().unwrap();
         t.check().unwrap();
         assert_no_leaks(&t);

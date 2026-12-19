@@ -160,6 +160,8 @@ impl Header {
             units: u64_at(72),
         };
         let sane = valid_page_size(h.page_size)
+            // The next commit adds one; a real database never gets here.
+            && h.sequence < u64::MAX
             && h.page_count >= 1
             && h.root < h.page_count
             && h.freelist < h.page_count
@@ -186,6 +188,38 @@ enum SlotState {
     Insane(u64),
     Unsupported(u32),
     Valid(Header),
+}
+
+/// Turns arbitrary bytes into a database file a fuzzer can explore: pages of
+/// the smallest size, header slots with the magic, version and page size,
+/// fields in range, and every checksum recomputed, so the fuzzer reaches
+/// what lies behind them. A real database file of that page size comes out
+/// unchanged, except for unit pages whose last units are in use.
+pub(crate) fn fuzz_fix_file(file: &mut Vec<u8>) {
+    let ps = MIN_PAGE_SIZE as usize;
+    let pages = file.len().div_ceil(ps).max(1);
+    file.resize(pages * ps, 0);
+    let pages = pages as u64;
+    for slot in 0..2 {
+        let b = &mut file[slot * SLOT_SIZE..(slot + 1) * SLOT_SIZE];
+        b[0..8].copy_from_slice(&MAGIC);
+        b[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        b[12..16].copy_from_slice(&MIN_PAGE_SIZE.to_le_bytes());
+        b[24..32].copy_from_slice(&pages.to_le_bytes());
+        for at in [32, 40, 48, 72] {
+            let v = u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) % pages;
+            b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let crc = crc32fast::hash(&b[..HEADER_LEN - CHECKSUM_LEN]);
+        b[HEADER_LEN - CHECKSUM_LEN..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+    }
+    for id in 1..pages {
+        let page = &mut file[id as usize * ps..(id as usize + 1) * ps];
+        let (body, crc) = page.split_at_mut(ps - CHECKSUM_LEN);
+        crc.copy_from_slice(
+            &PageIo::<crate::storage::vfs::MemStorage>::page_crc(id, body).to_le_bytes(),
+        );
+    }
 }
 
 fn valid_page_size(size: u32) -> bool {
@@ -377,9 +411,12 @@ impl<S: Storage> PageIo<S> {
                 "units {unit}+{len} B of page {id} are out of range"
             )));
         }
+        let offset = id
+            .checked_mul(self.page_size as u64)
+            .ok_or_else(|| corrupt(format!("page {id} is out of range")))?
+            + (unit as usize * UNIT_SIZE) as u64;
         let mut data = vec![0u8; len];
-        self.storage
-            .read_at(self.unit_offset(id, unit), &mut data)?;
+        self.storage.read_at(offset, &mut data)?;
         Ok(data)
     }
 
@@ -389,9 +426,12 @@ impl<S: Storage> PageIo<S> {
         if id == 0 {
             return Err(Error::InvalidArgument("page 0 is the header"));
         }
+        // A damaged reference may hold any id, so the offset may not fit.
+        let offset = id
+            .checked_mul(self.page_size as u64)
+            .ok_or_else(|| corrupt(format!("page {id} is out of range")))?;
         let mut page = vec![0u8; self.page_size];
-        self.storage
-            .read_at(id * self.page_size as u64, &mut page)?;
+        self.storage.read_at(offset, &mut page)?;
         let stored = u32::from_le_bytes(page[self.payload_size()..].try_into().unwrap());
         page.truncate(self.payload_size());
         if Self::page_crc(id, &page) != stored {
@@ -1001,6 +1041,11 @@ impl<S: Storage> Pager<S> {
     /// log transaction up to `checkpoint_txn`.
     pub fn commit_checkpoint(&mut self, root: PageId, checkpoint_txn: u64) -> Result<()> {
         self.check_poisoned()?;
+        // Headers at the last sequence number are refused as impossible, so
+        // never write one. (2^64 commits are out of reach of a real database.)
+        if self.header.sequence >= u64::MAX - 1 {
+            return Err(corrupt("header sequence numbers are exhausted"));
+        }
         if root >= self.page_count {
             return Err(Error::InvalidArgument("root page out of range"));
         }
@@ -1057,7 +1102,7 @@ impl<S: Storage> Pager<S> {
         self.mutate(|s| s.sync())?;
         let next = Header {
             page_size: self.header.page_size,
-            sequence: self.header.sequence + 1,
+            sequence: self.header.sequence + 1, // checked above
             page_count: self.page_count,
             root,
             freelist: chain.first().copied().unwrap_or(0),
@@ -1171,6 +1216,48 @@ mod tests {
 
     fn reopen(p: Pager<MemStorage>) -> Result<Pager<MemStorage>> {
         Pager::open(MemStorage::from_vec(p.storage().to_vec()))
+    }
+
+    /// Found by the `db_file` fuzz target: a damaged overflow chain named a
+    /// page whose offset overflowed.
+    /// Found by the `db_file` fuzz target: the next commit overflowed.
+    #[test]
+    fn a_header_at_the_last_sequence_number_is_corrupt() {
+        let p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let mut file = p.storage().to_vec();
+        for slot in 0..2 {
+            let mut h = *p.header();
+            h.sequence = u64::MAX - slot as u64;
+            let at = (h.sequence % 2) as usize * SLOT_SIZE;
+            file[at..at + SLOT_SIZE].copy_from_slice(&h.encode());
+        }
+        assert!(matches!(
+            Pager::open(MemStorage::from_vec(file.clone())),
+            Err(Error::Corrupt(_))
+        ));
+        // One before it opens, but refuses to commit into it.
+        let mut h = *p.header();
+        h.sequence = u64::MAX - 1;
+        let at = (h.sequence % 2) as usize * SLOT_SIZE;
+        file[at..at + SLOT_SIZE].copy_from_slice(&h.encode());
+        let other = SLOT_SIZE - at;
+        file[other..other + SLOT_SIZE].fill(0);
+        let mut p = Pager::open(MemStorage::from_vec(file)).unwrap();
+        assert!(matches!(p.commit(0), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn page_ids_past_any_offset_are_errors() {
+        let p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let huge = u64::MAX / 16;
+        // Readers go through the shared page I/O, which knows no page count.
+        assert!(matches!(p.io().read_page(huge), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            p.io().read_units(huge, 0, 10),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(p.io().read_page(1_000).is_err(), "past the end of the file");
+        assert!(p.read_page(huge).is_err());
     }
 
     #[test]

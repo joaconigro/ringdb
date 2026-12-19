@@ -22,5 +22,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and
 ## Development
 
 ```sh
-cargo test
+cargo test                       # unit, model, crash and fuzz-smoke tests
+cargo bench --bench compare      # against SQLite and redb (docs/BENCHMARKS.md)
 ```
+
+Fuzzing needs nightly and cargo-fuzz: see [fuzz/README.md](fuzz/README.md).
