@@ -24,7 +24,9 @@ cargo bench --bench compare -- scan    # groups whose name has "scan"
 - SQLite stores the pairs in a `WITHOUT ROWID` table, so its primary key
   B-tree holds them directly, as the other two do.
 - The read groups preload 100,000 keys and then checkpoint (RingDB, and
-  SQLite's WAL), so they read from each engine's tree.
+  SQLite's WAL), so they read from each engine's tree. The `_cold` groups
+  give each engine a 256 KiB cache instead (64 RingDB pages), so most
+  reads miss it and read from the OS page cache.
 
 ## Results
 
@@ -37,8 +39,10 @@ Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
 | Same, then checkpoint | 20.3 ms (0.49 M/s) | **9.0 ms** (1.1 M/s) | 25.1 ms (0.40 M/s) |
 | Commit 1 put, no sync | **5.8 µs** (173 k/s) | 11.0 µs (91 k/s) | 10.5 µs (95 k/s) |
 | Commit 1 put, durable | 3.0 ms (332/s) | 2.8 ms (360/s) | 2.9 ms (339/s) |
-| Get a random key of 100,000 | 0.89 µs | 1.70 µs | **0.86 µs** |
-| Scan 100 keys from a random one | 17.9 µs | 16.4 µs | **3.1 µs** |
+| Get a random key of 100,000 | **0.63 µs** | 1.63 µs | 0.89 µs |
+| Same, 256 KiB cache | **1.67 µs** | 2.48 µs | 3.61 µs |
+| Scan 100 keys from a random one | 13.5 µs | 16.5 µs | **3.4 µs** |
+| Same, 256 KiB cache | 18.9 µs | 18.7 µs | **11.8 µs** |
 | Put a 1 MiB value, no sync | 4.6 ms (217 MiB/s) | 1.05 ms (957 MiB/s) | **0.60 ms** (1.6 GiB/s) |
 | Get a 1 MiB value | 208 µs (4.7 GiB/s) | 992 µs (1.0 GiB/s) | **99 µs** (9.9 GiB/s) |
 
@@ -55,12 +59,18 @@ Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
   too, the bulk insert takes 20 ms against SQLite's 9 ms. About 9 ms of
   that is three full syncs, which SQLite skips under `synchronous=OFF`; the
   rest is the tree.
-- **Point reads match redb and are twice as fast as SQLite**, thanks to the
-  cache of decoded nodes.
-- **Scans are 6 times slower than redb's.** A range chunk collects one
-  leaf's entries, copying every key and value, and merges in the overlay.
-  redb reads entries in place. This is the case for the optional item of
-  reading nodes in place, and for copying less per chunk.
+- **Point reads are the fastest of the three**, hot or cold. Cached nodes
+  are their pages, read in place: a read binary-searches each page on its
+  path and copies out only the value. Reading nodes in place instead of
+  decoding every page into keys and values halved cold point reads
+  (3.4 → 1.7 µs) and made hot ones 15% faster.
+- **Scans are 4 times slower than redb's** when cached (13.5 µs against
+  3.4 µs), and on par with SQLite. Reading in place cut them by 20% hot
+  and 36% cold (16.9 → 13.5 µs, 29.4 → 18.9 µs). What remains is the
+  chunk itself: a range chunk copies the leaf's entries in range into a
+  vector and merges in the overlay, and the iterator copies them again;
+  redb's iterator returns entries straight from its pages, and this
+  benchmark doesn't copy them. Copying less per chunk is a roadmap item.
 - **Scans of recent commits are slower still.** Before the checkpoint, the
   100,000 keys of ten large transactions are all in the overlay (a fold
   needs 256 transactions), and each chunk copies up to 256 overlay entries

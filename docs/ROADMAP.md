@@ -30,14 +30,14 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [x] Bε-tree: point get, put, delete, range scan, with an integrity checker
       (`src/storage/betree.rs`). Model-based property test in
       `tests/betree_model.rs`, crash sweep in `tests/crash_betree.rs`.
-- [x] Page cache of decoded nodes with CLOCK eviction (`src/storage/cache.rs`).
+- [x] Page cache with CLOCK eviction (`src/storage/cache.rs`).
       Point reads went from about 41k/s to about 347k/s with the default
       1,024 pages, and about 1.36M/s when the whole tree fits.
-- [ ] Optional: read nodes in place instead of decoding them, to speed up
-      cache misses. Worth doing only if benchmarks show cold reads matter.
-      They show hot scans matter: 100 keys take 17.9 µs against redb's
-      3.1 µs, since a range chunk copies every entry of its leaf
-      (`docs/BENCHMARKS.md`).
+- [x] Read nodes in place instead of decoding them (`PageNode` in
+      `src/storage/betree.rs`). Against decoding, with a cache of 64 pages
+      (`_cold` groups in `docs/BENCHMARKS.md`): point reads 3.4 → 1.7 µs,
+      scans of 100 keys 29.4 → 18.9 µs. With the tree cached: point reads
+      0.74 → 0.63 µs, scans 16.9 → 13.5 µs. Writes are unchanged.
 - [x] Overflow pages for values over 1/4 page, up to 256 MiB
       (`src/storage/betree.rs`). Covered by the model test and the crash
       sweep. In memory: about 0.85 to 3.2 GB/s writes and 2.8 to 8.4 GB/s
@@ -93,11 +93,12 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       tree descents now stop at 64 levels so a cycle cannot hang a read.
 - [x] Benchmarks against SQLite and redb (`criterion`, `benches/compare.rs`,
       results in `docs/BENCHMARKS.md`). RingDB commits about twice as fast
-      as both, and its point reads match redb's and are twice as fast as
-      SQLite's. Scans are 6 times slower than redb's, and building the
-      tree at checkpoints costs more than SQLite's inserts.
-- [ ] Scans copy less: a range chunk copies every entry of its leaf, and
-      up to 256 overlay entries, however few the iterator takes. Scanning
+      as both, and its point reads are the fastest of the three. Scans are
+      4 times slower than redb's, and building the tree at checkpoints
+      costs more than SQLite's inserts.
+- [ ] Scans copy less: a range chunk copies every entry of its leaf in
+      range, and up to 256 overlay entries, however few the iterator takes,
+      and the iterator copies them again. Scanning
       100 recent keys still in the overlay takes 62 µs.
 
 ## M2: Path model

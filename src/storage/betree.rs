@@ -64,8 +64,12 @@
 //!
 //! # Page cache
 //!
-//! Committed nodes are cached decoded (see [`ClockCache`]), so a hot path
-//! through the tree costs no I/O and no decoding. A committed page never
+//! Committed nodes are cached as their pages, read in place (see
+//! [`ClockCache`] and `PageNode`): reading a page only records where its
+//! entries start, and readers binary-search the page and copy out just what
+//! they return. A cache miss so costs one read and one pass over the page,
+//! with no allocation per entry. Only a writer that changes a node decodes
+//! it into a [`Node`]. A committed page never
 //! changes while anyone can read it, so cached nodes never need
 //! invalidating. A page is evicted when it leaves limbo (its id may then be
 //! reused), and a commit caches the nodes it wrote. [`BeTree::check`]
@@ -373,71 +377,306 @@ impl Node {
         out
     }
 
+    /// Decodes a page. The same validation as reading it in place: see
+    /// [`PageNode::parse`].
     fn decode(id: PageId, page: &[u8]) -> Result<Node> {
+        Ok(PageNode::parse(id, page.to_vec())?.to_node())
+    }
+}
+
+/// A committed node read in place: its page as it is on disk, and where
+/// each part starts. Readers search it and copy what they need straight
+/// from the page, so reading a page costs no allocation per entry. Only a
+/// writer that changes the node decodes it into a [`Node`].
+#[derive(Debug)]
+struct PageNode {
+    page: Vec<u8>,
+    leaf: bool,
+    /// Where each leaf entry starts, or each buffered message.
+    items: Vec<u32>,
+    /// Where each pivot starts (internal nodes).
+    pivots: Vec<u32>,
+    children: Vec<PageId>,
+}
+
+impl PageNode {
+    /// Reads a page's layout and validates it: everything within the page,
+    /// keys sorted, known tags, valid value references. Accessors rely on
+    /// that, so they never fail.
+    fn parse(id: PageId, page: Vec<u8>) -> Result<PageNode> {
         let bad = |what: &str| Error::Corrupt(format!("page {id}: {what}"));
-        let mut r = Reader { buf: page, pos: 0 };
+        let mut r = Reader { buf: &page, pos: 0 };
         let kind = r.u8()?;
         let a = r.u16()? as usize;
         let b = r.u16()? as usize;
-        let node = match kind {
+        let mut items = Vec::new();
+        let mut pivots = Vec::new();
+        let mut children = Vec::new();
+        let leaf = match kind {
             LEAF => {
-                let mut entries = Vec::with_capacity(a);
+                items.reserve(a);
+                let mut prev: Option<&[u8]> = None;
                 for _ in 0..a {
+                    items.push(r.pos as u32);
                     let (kl, vl) = (r.u16()? as usize, r.u16()?);
-                    let k = r.bytes(kl)?.to_vec();
-                    entries.push((k, r.value(vl)?));
+                    let k = r.bytes(kl)?;
+                    r.value_ref(vl)?;
+                    if prev.replace(k).is_some_and(|p| p >= k) {
+                        return Err(bad("leaf keys are not sorted"));
+                    }
                 }
-                if !strictly_sorted(entries.iter().map(|(k, _)| k)) {
-                    return Err(bad("leaf keys are not sorted"));
-                }
-                Node::Leaf { entries }
+                true
             }
             INTERNAL => {
                 if a == 0 {
                     return Err(bad("internal node has no children"));
                 }
-                let children = (0..a)
-                    .map(|_| match r.u64()? {
-                        0 => Err(bad("child page 0")),
-                        id => Ok(Child::Page(id)),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut pivots = Vec::with_capacity(a - 1);
-                for _ in 1..a {
-                    let kl = r.u16()? as usize;
-                    pivots.push(r.bytes(kl)?.to_vec());
+                children.reserve(a);
+                for _ in 0..a {
+                    match r.u64()? {
+                        0 => return Err(bad("child page 0")),
+                        id => children.push(id),
+                    }
                 }
-                let mut buffer = Vec::with_capacity(b);
+                pivots.reserve(a - 1);
+                let mut prev: Option<&[u8]> = None;
+                for _ in 1..a {
+                    pivots.push(r.pos as u32);
+                    let kl = r.u16()? as usize;
+                    let k = r.bytes(kl)?;
+                    if prev.replace(k).is_some_and(|p| p >= k) {
+                        return Err(bad("pivots are not sorted"));
+                    }
+                }
+                items.reserve(b);
+                let mut prev: Option<&[u8]> = None;
                 for _ in 0..b {
+                    items.push(r.pos as u32);
                     let tag = r.u8()?;
                     let kl = r.u16()? as usize;
-                    let k = r.bytes(kl)?.to_vec();
-                    let m = match tag {
+                    let k = r.bytes(kl)?;
+                    match tag {
                         TAG_PUT => {
                             let vl = r.u16()?;
-                            Msg::Put(r.value(vl)?)
+                            r.value_ref(vl)?;
                         }
-                        TAG_DELETE => Msg::Delete,
+                        TAG_DELETE => {}
                         _ => return Err(bad("unknown message tag")),
-                    };
-                    buffer.push((k, m));
+                    }
+                    if prev.replace(k).is_some_and(|p| p >= k) {
+                        return Err(bad("buffer is not sorted"));
+                    }
                 }
-                if !strictly_sorted(pivots.iter()) {
-                    return Err(bad("pivots are not sorted"));
-                }
-                if !strictly_sorted(buffer.iter().map(|(k, _)| k)) {
-                    return Err(bad("buffer is not sorted"));
-                }
-                Node::Internal {
-                    pivots,
-                    children,
-                    buffer,
-                }
+                false
             }
             _ => return Err(bad("unknown node type")),
         };
-        Ok(node)
+        Ok(PageNode {
+            page,
+            leaf,
+            items,
+            pivots,
+            children,
+        })
     }
+
+    fn u16_at(&self, at: usize) -> usize {
+        u16::from_le_bytes([self.page[at], self.page[at + 1]]) as usize
+    }
+
+    /// The key of leaf entry or message `i`.
+    fn item_key(&self, i: usize) -> &[u8] {
+        let at = self.items[i] as usize;
+        // Leaf entry: [klen][vlen][key]; message: [tag][klen][key].
+        let (len_at, key_at) = if self.leaf {
+            (at, at + 4)
+        } else {
+            (at + 1, at + 3)
+        };
+        &self.page[key_at..key_at + self.u16_at(len_at)]
+    }
+
+    fn pivot(&self, i: usize) -> &[u8] {
+        let at = self.pivots[i] as usize;
+        &self.page[at + 2..at + 2 + self.u16_at(at)]
+    }
+
+    /// The value of leaf entry `i`.
+    fn entry_value(&self, i: usize) -> Stored {
+        let at = self.items[i] as usize;
+        let (kl, vl) = (self.u16_at(at), self.u16_at(at + 2) as u16);
+        let mut r = Reader {
+            buf: &self.page,
+            pos: at + 4 + kl,
+        };
+        r.value(vl).expect("validated when the page was read")
+    }
+
+    /// Buffered message `i`.
+    fn msg(&self, i: usize) -> Msg {
+        let at = self.items[i] as usize;
+        if self.page[at] == TAG_DELETE {
+            return Msg::Delete;
+        }
+        let kl = self.u16_at(at + 1);
+        let mut r = Reader {
+            buf: &self.page,
+            pos: at + 3 + kl,
+        };
+        let vl = r.u16().expect("validated when the page was read");
+        Msg::Put(r.value(vl).expect("validated when the page was read"))
+    }
+
+    /// The node, decoded, for a writer to change.
+    fn to_node(&self) -> Node {
+        let n = self.items.len();
+        if self.leaf {
+            Node::Leaf {
+                entries: (0..n)
+                    .map(|i| (self.item_key(i).to_vec(), self.entry_value(i)))
+                    .collect(),
+            }
+        } else {
+            Node::Internal {
+                pivots: (0..self.pivots.len())
+                    .map(|i| self.pivot(i).to_vec())
+                    .collect(),
+                children: self.children.iter().map(|&id| Child::Page(id)).collect(),
+                buffer: (0..n)
+                    .map(|i| (self.item_key(i).to_vec(), self.msg(i)))
+                    .collect(),
+            }
+        }
+    }
+}
+
+/// A node as readers see it: committed and read in place, or changed since
+/// the last commit and held decoded in memory. Both answer the same
+/// questions, so reads need not decode pages.
+#[derive(Clone)]
+enum NodeRef {
+    Mem(Arc<Node>),
+    Page(Arc<PageNode>),
+}
+
+impl NodeRef {
+    fn is_leaf(&self) -> bool {
+        match self {
+            NodeRef::Mem(n) => matches!(**n, Node::Leaf { .. }),
+            NodeRef::Page(p) => p.leaf,
+        }
+    }
+
+    /// Leaf entries, or buffered messages.
+    fn item_count(&self) -> usize {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Leaf { entries } => entries.len(),
+                Node::Internal { buffer, .. } => buffer.len(),
+            },
+            NodeRef::Page(p) => p.items.len(),
+        }
+    }
+
+    fn item_key(&self, i: usize) -> &[u8] {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Leaf { entries } => &entries[i].0,
+                Node::Internal { buffer, .. } => &buffer[i].0,
+            },
+            NodeRef::Page(p) => p.item_key(i),
+        }
+    }
+
+    fn entry_value(&self, i: usize) -> Stored {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Leaf { entries } => entries[i].1.clone(),
+                Node::Internal { .. } => unreachable!("only leaves have entries"),
+            },
+            NodeRef::Page(p) => p.entry_value(i),
+        }
+    }
+
+    fn msg(&self, i: usize) -> Msg {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Internal { buffer, .. } => buffer[i].1.clone(),
+                Node::Leaf { .. } => unreachable!("only internal nodes have messages"),
+            },
+            NodeRef::Page(p) => p.msg(i),
+        }
+    }
+
+    fn pivot_count(&self) -> usize {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Internal { pivots, .. } => pivots.len(),
+                Node::Leaf { .. } => 0,
+            },
+            NodeRef::Page(p) => p.pivots.len(),
+        }
+    }
+
+    fn pivot(&self, i: usize) -> &[u8] {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Internal { pivots, .. } => &pivots[i],
+                Node::Leaf { .. } => unreachable!("leaves have no pivots"),
+            },
+            NodeRef::Page(p) => p.pivot(i),
+        }
+    }
+
+    fn child(&self, i: usize) -> Child {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Internal { children, .. } => children[i].clone(),
+                Node::Leaf { .. } => unreachable!("leaves have no children"),
+            },
+            NodeRef::Page(p) => Child::Page(p.children[i]),
+        }
+    }
+
+    /// The first index whose item key fails `pred`, which must hold for a
+    /// prefix of the (sorted) keys.
+    fn item_partition(&self, pred: impl Fn(&[u8]) -> bool) -> usize {
+        partition(self.item_count(), |i| pred(self.item_key(i)))
+    }
+
+    /// The same over the pivots.
+    fn pivot_partition(&self, pred: impl Fn(&[u8]) -> bool) -> usize {
+        partition(self.pivot_count(), |i| pred(self.pivot(i)))
+    }
+
+    /// The index of the item with key `key`, if any.
+    fn find_item(&self, key: &[u8]) -> Option<usize> {
+        let i = self.item_partition(|k| k < key);
+        (i < self.item_count() && self.item_key(i) == key).then_some(i)
+    }
+
+    /// The node decoded: for checks, which need all of it.
+    fn decoded(&self) -> std::borrow::Cow<'_, Node> {
+        match self {
+            NodeRef::Mem(n) => std::borrow::Cow::Borrowed(&**n),
+            NodeRef::Page(p) => std::borrow::Cow::Owned(p.to_node()),
+        }
+    }
+}
+
+/// The first index in `0..len` for which `pred` fails, given that it holds
+/// for a prefix and fails for the rest.
+fn partition(len: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Decodes a node page, for fuzzing: never panics, and a node that decodes
@@ -447,12 +686,6 @@ pub(crate) fn fuzz_node(page: &[u8]) {
         let again = Node::decode(1, &node.encode()).expect("an encoded node decodes");
         assert_eq!(again, node, "a node survives encoding");
     }
-}
-
-fn strictly_sorted<'a>(keys: impl Iterator<Item = &'a Key>) -> bool {
-    let mut prev: Option<&Key> = None;
-    keys.into_iter()
-        .all(|k| prev.replace(k).is_none_or(|p| p < k))
 }
 
 struct Reader<'a> {
@@ -480,8 +713,16 @@ impl<'a> Reader<'a> {
     }
     /// A value whose length field was `vl`.
     fn value(&mut self, vl: u16) -> Result<Stored> {
+        Ok(match self.value_ref(vl)? {
+            ValueRef::Inline(v) => Stored::Inline(v.to_vec()),
+            ValueRef::Overflow(r) => Stored::Overflow(r),
+        })
+    }
+
+    /// Like [`Reader::value`], without copying inline bytes.
+    fn value_ref(&mut self, vl: u16) -> Result<ValueRef<'a>> {
         if vl != OVERFLOW_MARK {
-            return Ok(Stored::Inline(self.bytes(vl as usize)?.to_vec()));
+            return Ok(ValueRef::Inline(self.bytes(vl as usize)?));
         }
         let len = u32::from_le_bytes(self.bytes(4)?.try_into().unwrap());
         if len as usize > MAX_VALUE_LEN {
@@ -504,8 +745,14 @@ impl<'a> Reader<'a> {
             second: b,
             crc,
         });
-        Ok(Stored::Overflow(OutRef { len, first, tail }))
+        Ok(ValueRef::Overflow(OutRef { len, first, tail }))
     }
+}
+
+/// A value in a page, before it is copied out.
+enum ValueRef<'a> {
+    Inline(&'a [u8]),
+    Overflow(OutRef),
 }
 
 /// Applies sorted messages to sorted leaf entries. Messages win over
@@ -724,7 +971,7 @@ struct Reached {
 struct Shared<S: Storage> {
     io: Arc<PageIo<S>>,
     /// Decoded committed nodes.
-    cache: Mutex<ClockCache<Arc<Node>>>,
+    cache: Mutex<ClockCache<Arc<PageNode>>>,
     epochs: Mutex<Epochs>,
 }
 
@@ -762,19 +1009,19 @@ impl<S: Storage> Shared<S> {
             .unwrap_or(u64::MAX)
     }
 
-    fn load(&self, child: &Child) -> Result<Arc<Node>> {
+    fn load(&self, child: &Child) -> Result<NodeRef> {
         let id = match child {
-            Child::Mem(node) => return Ok(node.clone()),
+            Child::Mem(node) => return Ok(NodeRef::Mem(node.clone())),
             Child::Page(id) => *id,
         };
         if let Some(node) = lock(&self.cache).get(id) {
-            return Ok(node.clone());
+            return Ok(NodeRef::Page(node.clone()));
         }
         // Read without holding the lock, so other readers are not blocked
-        // on this page's I/O.
-        let node = Arc::new(Node::decode(id, &self.io.read_page(id)?)?);
+        // on this page's I/O. The page is read in place, not decoded.
+        let node = Arc::new(PageNode::parse(id, self.io.read_page(id)?)?);
         lock(&self.cache).insert(id, node.clone());
-        Ok(node)
+        Ok(NodeRef::Page(node))
     }
 
     /// How a value of `len` bytes is split: full overflow pages, and the
@@ -856,18 +1103,18 @@ impl<S: Storage> Shared<S> {
         Ok(out)
     }
 
-    fn resolve(&self, v: &Stored) -> Result<Val> {
+    /// The bytes of a value. Takes it by value, so inline bytes are moved,
+    /// not copied again.
+    fn resolve(&self, v: Stored) -> Result<Val> {
         match v {
-            Stored::Inline(v) => Ok(v.clone()),
+            Stored::Inline(v) => Ok(v),
             Stored::Big(v) => v.to_vec(),
-            Stored::Overflow(r) => Ok(self.read_chain(r, true)?.0),
+            Stored::Overflow(r) => Ok(self.read_chain(&r, true)?.0),
         }
     }
 
     fn get(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.locate(root, key)?
-            .map(|v| self.resolve(&v))
-            .transpose()
+        self.locate(root, key)?.map(|v| self.resolve(v)).transpose()
     }
 
     /// The value stored under `key`, as its node holds it.
@@ -878,29 +1125,18 @@ impl<S: Storage> Shared<S> {
         let mut node = self.load(root)?;
         let mut depth = 1;
         loop {
-            let next = match &*node {
-                Node::Leaf { entries } => {
-                    return Ok(entries
-                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-                        .ok()
-                        .map(|i| entries[i].1.clone()));
-                }
-                Node::Internal {
-                    pivots,
-                    children,
-                    buffer,
-                } => {
-                    if let Ok(i) = buffer.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                        return Ok(match &buffer[i].1 {
-                            Msg::Put(v) => Some(v.clone()),
-                            Msg::Delete => None,
-                        });
-                    }
-                    let i = pivots.partition_point(|p| p.as_slice() <= key);
-                    self.descend(&children[i], &mut depth)?
-                }
-            };
-            node = next;
+            let found = node.find_item(key);
+            if node.is_leaf() {
+                return Ok(found.map(|i| node.entry_value(i)));
+            }
+            if let Some(i) = found {
+                return Ok(match node.msg(i) {
+                    Msg::Put(v) => Some(v),
+                    Msg::Delete => None,
+                });
+            }
+            let i = node.pivot_partition(|p| p <= key);
+            node = self.descend(&node.child(i), &mut depth)?;
         }
     }
 
@@ -938,7 +1174,7 @@ impl<S: Storage> Shared<S> {
             let entries = self
                 .collect(root, as_slice(&start), chunk_end)?
                 .into_iter()
-                .map(|(k, v)| Ok((k, self.resolve(&v)?)))
+                .map(|(k, v)| Ok((k, self.resolve(v)?)))
                 .collect::<Result<Vec<_>>>()?;
             match hi {
                 Some(hi) if entries.is_empty() => start = Bound::Included(hi),
@@ -953,30 +1189,20 @@ impl<S: Storage> Shared<S> {
         let mut hi = None;
         let mut node = self.load(root)?;
         let mut depth = 1;
-        loop {
-            let next = {
-                let Node::Internal {
-                    pivots, children, ..
-                } = &*node
-                else {
-                    return Ok(hi);
-                };
-                let i = match start {
-                    // Keys after an excluded `s` start in the same child as `s`.
-                    Bound::Included(s) | Bound::Excluded(s) => {
-                        pivots.partition_point(|p| p.as_slice() <= s)
-                    }
-                    Bound::Unbounded => 0,
-                };
-                // Inner pivots lie within the outer bounds, so the deepest
-                // one is the tightest.
-                if let Some(p) = pivots.get(i) {
-                    hi = Some(p.clone());
-                }
-                self.descend(&children[i], &mut depth)?
+        while !node.is_leaf() {
+            let i = match start {
+                // Keys after an excluded `s` start in the same child as `s`.
+                Bound::Included(s) | Bound::Excluded(s) => node.pivot_partition(|p| p <= s),
+                Bound::Unbounded => 0,
             };
-            node = next;
+            // Inner pivots lie within the outer bounds, so the deepest one
+            // is the tightest.
+            if i < node.pivot_count() {
+                hi = Some(node.pivot(i).to_vec());
+            }
+            node = self.descend(&node.child(i), &mut depth)?;
         }
+        Ok(hi)
     }
 
     /// The mirror of [`Shared::range_chunk`]: the last non-empty part of the
@@ -1022,7 +1248,7 @@ impl<S: Storage> Shared<S> {
                 .collect(root, chunk_start, as_slice(&end))?
                 .into_iter()
                 .rev()
-                .map(|(k, v)| Ok((k, self.resolve(&v)?)))
+                .map(|(k, v)| Ok((k, self.resolve(v)?)))
                 .collect::<Result<Vec<_>>>()?;
             match lo {
                 Some(lo) if entries.is_empty() => end = Bound::Excluded(lo),
@@ -1037,34 +1263,26 @@ impl<S: Storage> Shared<S> {
         let mut lo = None;
         let mut node = self.load(root)?;
         let mut depth = 1;
-        loop {
-            let next = {
-                let Node::Internal {
-                    pivots, children, ..
-                } = &*node
-                else {
-                    return Ok(lo);
-                };
-                // Child i holds keys in [pivots[i-1], pivots[i]).
-                let i = match end {
-                    Bound::Included(e) => pivots.partition_point(|p| p.as_slice() <= e),
-                    // Keys below an excluded pivot end in the child before it.
-                    Bound::Excluded(e) => pivots.partition_point(|p| p.as_slice() < e),
-                    Bound::Unbounded => pivots.len(),
-                };
-                if i > 0 {
-                    lo = Some(pivots[i - 1].clone());
-                }
-                self.descend(&children[i], &mut depth)?
+        while !node.is_leaf() {
+            // Child i holds keys in [pivots[i-1], pivots[i]).
+            let i = match end {
+                Bound::Included(e) => node.pivot_partition(|p| p <= e),
+                // Keys below an excluded pivot end in the child before it.
+                Bound::Excluded(e) => node.pivot_partition(|p| p < e),
+                Bound::Unbounded => node.pivot_count(),
             };
-            node = next;
+            if i > 0 {
+                lo = Some(node.pivot(i - 1).to_vec());
+            }
+            node = self.descend(&node.child(i), &mut depth)?;
         }
+        Ok(lo)
     }
 
     /// Loads the child one level below `depth`, and counts the level. A
     /// damaged tree could link a node back to an ancestor, so descents stop
     /// at [`MAX_DEPTH`].
-    fn descend(&self, child: &Child, depth: &mut usize) -> Result<Arc<Node>> {
+    fn descend(&self, child: &Child, depth: &mut usize) -> Result<NodeRef> {
         *depth += 1;
         if *depth > MAX_DEPTH {
             return Err(Error::Corrupt(format!(
@@ -1091,37 +1309,29 @@ impl<S: Storage> Shared<S> {
         end: Bound<&[u8]>,
         mut depth: usize,
     ) -> Result<Vec<(Key, Stored)>> {
-        let in_range = |k: &[u8]| after_start(k, start) && before_end(k, end);
         let node = self.descend(child, &mut depth)?;
-        match &*node {
-            Node::Leaf { entries } => Ok(entries
-                .iter()
-                .filter(|(k, _)| in_range(k))
-                .cloned()
-                .collect()),
-            Node::Internal {
-                pivots,
-                children,
-                buffer,
-            } => {
-                let mut out = Vec::new();
-                for (i, child) in children.iter().enumerate() {
-                    // Child i holds keys in [pivots[i-1], pivots[i]).
-                    let below_start = pivots.get(i).is_some_and(|hi| ends_before(hi, start));
-                    let above_end = i > 0 && !before_end(&pivots[i - 1], end);
-                    if !below_start && !above_end {
-                        out.extend(self.collect_below(child, start, end, depth)?);
-                    }
-                }
-                let msgs = buffer
-                    .iter()
-                    .filter(|(k, _)| in_range(k))
-                    .cloned()
-                    .collect();
-                // Read-only: what the messages supersede stays allocated.
-                Ok(merge_into_entries(out, msgs, &mut Vec::new()))
-            }
+        // The items within the bounds, found by binary search: keys are
+        // sorted, so each bound holds for a prefix of them.
+        let lo = node.item_partition(|k| !after_start(k, start));
+        let hi = node.item_partition(|k| before_end(k, end)).max(lo);
+        if node.is_leaf() {
+            return Ok((lo..hi)
+                .map(|i| (node.item_key(i).to_vec(), node.entry_value(i)))
+                .collect());
         }
+        // Child i holds keys in [pivots[i-1], pivots[i]): the children from
+        // the first not wholly below `start` to the last not above `end`.
+        let first = node.pivot_partition(|p| ends_before(p, start));
+        let last = node.pivot_partition(|p| before_end(p, end));
+        let mut out = Vec::new();
+        for i in first..=last {
+            out.extend(self.collect_below(&node.child(i), start, end, depth)?);
+        }
+        let msgs = (lo..hi)
+            .map(|i| (node.item_key(i).to_vec(), node.msg(i)))
+            .collect();
+        // Read-only: what the messages supersede stays allocated.
+        Ok(merge_into_entries(out, msgs, &mut Vec::new()))
     }
 }
 
@@ -1636,8 +1846,9 @@ impl<S: Storage> BeTree<S> {
                 // the page reread it; it stays intact in limbo until no
                 // snapshot can reach it.
                 let cached = lock(&self.shared.cache).remove(id);
+                // A writer needs the node decoded, to change it.
                 let node = match cached {
-                    Some(node) => Arc::unwrap_or_clone(node),
+                    Some(page) => page.to_node(),
                     None => Node::decode(id, &self.shared.io.read_page(id)?)?,
                 };
                 self.free_page(id)?;
@@ -1991,7 +2202,7 @@ impl<S: Storage> BeTree<S> {
     fn write_child(
         &mut self,
         child: &mut Child,
-        written: &mut Vec<(PageId, Arc<Node>)>,
+        written: &mut Vec<(PageId, Arc<PageNode>)>,
     ) -> Result<()> {
         let Child::Mem(node) = child else {
             return Ok(());
@@ -2018,11 +2229,11 @@ impl<S: Storage> BeTree<S> {
             }
         }
         let id = self.pager.allocate();
-        self.pager.write_page(id, &node.encode())?;
-        let Child::Mem(node) = std::mem::replace(child, Child::Page(id)) else {
-            unreachable!("matched above");
-        };
-        written.push((id, node));
+        let page = node.encode();
+        self.pager.write_page(id, &page)?;
+        *child = Child::Page(id);
+        // Cached as readers read it: in place.
+        written.push((id, Arc::new(PageNode::parse(id, page)?)));
         Ok(())
     }
 
@@ -2081,7 +2292,7 @@ impl<S: Storage> BeTree<S> {
     /// Every cached node must be reachable (or in limbo, where snapshots
     /// may still read it), and equal to its page.
     fn check_cache(&self, reachable: &HashSet<PageId>) -> Result<()> {
-        let cached: Vec<(PageId, Arc<Node>)> = lock(&self.shared.cache)
+        let cached: Vec<(PageId, Arc<PageNode>)> = lock(&self.shared.cache)
             .iter()
             .map(|(id, node)| (id, node.clone()))
             .collect();
@@ -2090,7 +2301,7 @@ impl<S: Storage> BeTree<S> {
             if !reachable.contains(&id) && !self.pager.in_limbo(id) {
                 return bad("neither reachable from the root nor in limbo");
             }
-            if Node::decode(id, &self.pager.read_page(id)?)? != *node {
+            if Node::decode(id, &self.pager.read_page(id)?)? != node.to_node() {
                 return bad("differs from the page on disk");
             }
         }
@@ -2179,6 +2390,7 @@ impl<S: Storage> BeTree<S> {
             Child::Mem(_) => stats.memory_nodes += 1,
         }
         let node = self.shared.load(child)?;
+        let node = node.decoded();
         if node.size() > self.payload() {
             return bad("node overflows its page".into());
         }
@@ -2780,7 +2992,9 @@ mod tests {
         t.put(b"k", &big(1, 10_000)).unwrap();
         t.commit().unwrap();
         let root = t.root.clone().unwrap();
-        let Some(Node::Leaf { entries }) = t.shared.load(&root).ok().map(|n| (*n).clone()) else {
+        let Some(Node::Leaf { entries }) =
+            t.shared.load(&root).ok().map(|n| n.decoded().into_owned())
+        else {
             panic!("root is a leaf");
         };
         let Stored::Overflow(OutRef { first, .. }) = entries[0].1 else {

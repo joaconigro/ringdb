@@ -253,12 +253,16 @@ own has no snapshot to look its target up in.
   rely on. An iterator that would resume from the bound it just read from
   fails with `Corrupt` instead of repeating a chunk forever.
 - **Read path:** pages are read through a pluggable storage layer
-  (`src/storage/vfs.rs`) into a cache of decoded nodes with CLOCK eviction
-  (`src/storage/cache.rs`). Prefix-compressed path keys are still planned.
+  (`src/storage/vfs.rs`) into a cache with CLOCK eviction
+  (`src/storage/cache.rs`). Cached nodes are their pages, read in place:
+  reading a page validates it and records where each entry starts, and
+  readers binary-search the page and copy out only what they return. This
+  halved cold point reads and cut cold scans by 40% against decoding every
+  page into keys and values (`docs/BENCHMARKS.md`). Prefix-compressed path keys are still planned.
   Copy-on-write keeps the cache simple: a committed page never changes while
   it is live, so cached nodes never need invalidating. A writer that changes
-  a node takes it out of the cache, so the node is moved instead of copied;
-  a snapshot that still needs it rereads the page. Pages are evicted again
+  a node takes it out of the cache and decodes it; a snapshot that still
+  needs it rereads the page. Pages are evicted again
   when they are reclaimed (see free pages).
   The backend is a file on native targets, memory for tests and in-memory
   mode, and OPFS or memory in browsers. Memory-mapping is at most an optional

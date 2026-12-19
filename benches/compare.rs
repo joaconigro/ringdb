@@ -14,6 +14,9 @@
 //!   syncs use `F_FULLFSYNC` on macOS too), redb `Durability::Immediate`.
 //! - "nosync" commits never wait for a sync: RingDB `Durability::NoSync`,
 //!   SQLite `synchronous=OFF`, redb `Durability::None`.
+//! - The `_cold` read groups use a 256 KiB cache, so most node reads miss
+//!   it and go to the file (which the OS's file cache serves): they measure
+//!   reading and decoding pages.
 //! - SQLite stores keys and values in a `WITHOUT ROWID` table, so its
 //!   primary key B-tree holds them directly, as the other two do.
 
@@ -29,6 +32,9 @@ use ringdb::storage::vfs::FileStorage;
 
 const VALUE_LEN: usize = 100;
 const CACHE_BYTES: usize = 64 << 20;
+/// The cache of the cold read groups: far smaller than the 100,000 keys, so
+/// most node reads miss it (and are served by the OS's file cache).
+const COLD_CACHE_BYTES: usize = 256 << 10;
 /// Keys preloaded for the read benchmarks.
 const PRELOAD: u64 = 100_000;
 
@@ -69,9 +75,12 @@ impl Drop for TempDir {
     }
 }
 
-trait Engine {
+trait Engine: Sized {
     const NAME: &'static str;
-    fn open(dir: &Path, durable: bool) -> Self;
+    fn open(dir: &Path, durable: bool) -> Self {
+        Self::open_with(dir, durable, CACHE_BYTES)
+    }
+    fn open_with(dir: &Path, durable: bool, cache_bytes: usize) -> Self;
     /// Writes all pairs in one transaction.
     fn put_all(&self, pairs: &[(Vec<u8>, Vec<u8>)]);
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
@@ -89,14 +98,14 @@ struct Ring(Store<FileStorage, FileStorage>);
 impl Engine for Ring {
     const NAME: &'static str = "ringdb";
 
-    fn open(dir: &Path, durable: bool) -> Self {
+    fn open_with(dir: &Path, durable: bool, cache_bytes: usize) -> Self {
         let options = Options {
             durability: if durable {
                 Durability::Full
             } else {
                 Durability::NoSync
             },
-            cache_pages: CACHE_BYTES / 4096,
+            cache_pages: cache_bytes / 4096,
             ..Options::default()
         };
         Ring(Store::open_path(dir.join("db.ringdb"), options).unwrap())
@@ -137,14 +146,14 @@ struct Sqlite(rusqlite::Connection);
 impl Engine for Sqlite {
     const NAME: &'static str = "sqlite";
 
-    fn open(dir: &Path, durable: bool) -> Self {
+    fn open_with(dir: &Path, durable: bool, cache_bytes: usize) -> Self {
         let c = rusqlite::Connection::open(dir.join("db.sqlite")).unwrap();
         c.pragma_update(None, "journal_mode", "WAL").unwrap();
         c.pragma_update(None, "synchronous", if durable { "FULL" } else { "OFF" })
             .unwrap();
         c.pragma_update(None, "fullfsync", "ON").unwrap();
         c.pragma_update(None, "checkpoint_fullfsync", "ON").unwrap();
-        c.pragma_update(None, "cache_size", -((CACHE_BYTES / 1024) as i64))
+        c.pragma_update(None, "cache_size", -((cache_bytes / 1024) as i64))
             .unwrap();
         c.execute(
             "CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID",
@@ -210,9 +219,9 @@ struct Redb {
 impl Engine for Redb {
     const NAME: &'static str = "redb";
 
-    fn open(dir: &Path, durable: bool) -> Self {
+    fn open_with(dir: &Path, durable: bool, cache_bytes: usize) -> Self {
         let db = redb::Builder::new()
-            .set_cache_size(CACHE_BYTES)
+            .set_cache_size(cache_bytes)
             .create(dir.join("db.redb"))
             .unwrap();
         Redb { db, durable }
@@ -336,9 +345,9 @@ fn commits<E: Engine>(c: &mut Criterion, durable: bool) {
     g.finish();
 }
 
-fn preloaded<E: Engine>() -> (TempDir, E) {
+fn preloaded<E: Engine>(cache_bytes: usize) -> (TempDir, E) {
     let dir = TempDir::new();
-    let db = E::open(&dir.0, false);
+    let db = E::open_with(&dir.0, false, cache_bytes);
     let pairs: Vec<_> = (0..PRELOAD).map(|i| (key(i), value(i))).collect();
     for chunk in pairs.chunks(10_000) {
         db.put_all(chunk);
@@ -350,10 +359,16 @@ fn preloaded<E: Engine>() -> (TempDir, E) {
     (dir, db)
 }
 
-/// Point reads of random present keys, from 100,000.
-fn reads<E: Engine>(c: &mut Criterion) {
-    let (_dir, db) = preloaded::<E>();
-    let mut g = c.benchmark_group("get_random_of_100k");
+/// Point reads of random present keys, and scans from random keys, of
+/// 100,000, with the 64 MiB cache (`cold`: with a 256 KiB one).
+fn reads<E: Engine>(c: &mut Criterion, cold: bool) {
+    let (cache, suffix) = if cold {
+        (COLD_CACHE_BYTES, "_cold")
+    } else {
+        (CACHE_BYTES, "")
+    };
+    let (_dir, db) = preloaded::<E>(cache);
+    let mut g = c.benchmark_group(format!("get_random_of_100k{suffix}"));
     g.throughput(Throughput::Elements(1));
     let mut i = 0u64;
     g.bench_function(E::NAME, |b| {
@@ -365,7 +380,7 @@ fn reads<E: Engine>(c: &mut Criterion) {
     });
     g.finish();
 
-    let mut g = c.benchmark_group("scan_100_of_100k");
+    let mut g = c.benchmark_group(format!("scan_100_of_100k{suffix}"));
     g.throughput(Throughput::Elements(100));
     g.bench_function(E::NAME, |b| {
         b.iter(|| {
@@ -411,7 +426,8 @@ fn all<E: Engine>(c: &mut Criterion) {
     insert_batch::<E>(c);
     commits::<E>(c, false);
     commits::<E>(c, true);
-    reads::<E>(c);
+    reads::<E>(c, false);
+    reads::<E>(c, true);
     large_values::<E>(c);
 }
 
