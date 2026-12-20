@@ -117,11 +117,62 @@ or "within 5 km" becomes a few range scans plus an exact distance filter. It
 needs no separate spatial structure such as an R-tree. Lines and polygons
 need several index entries each, one per covering cell, and come later.
 
+### Vectors
+
+Embeddings are stored at paths like any other value (`docs/7/embedding`),
+and a vector index on a path pattern answers "the k nearest to this one"
+(roadmap M2.5). The index's entries are ordinary keys in the same tree,
+written in the transaction that writes the vector. So the index is atomic
+with the data, matches each reader's snapshot exactly, survives crashes like
+everything else, and stays in the one file, WebAssembly included. Filters
+come from path patterns and other indexes. A separate vector store cannot
+offer that. Like points, vectors have no meaningful order, so they get their
+own index kind: a space-filling curve does not work in hundreds of
+dimensions.
+
+- **Type:** `Vector`, f32 first, then f16, int8 and bit vectors. A
+  constraint fixes a pattern's dimensions (`docs/*/embedding: Vector(384)`).
+- **Distances:** cosine, dot product and L2, plus Hamming for bit codes,
+  with SIMD kernels for NEON, AVX2 and WebAssembly, and a portable
+  fallback.
+- **Phase 1, brute force over compact codes.** The index keeps one code per
+  vector in one key range: 1 bit per dimension (48 bytes for 384
+  dimensions) or 1 byte. A query scans the codes and re-ranks the best few
+  hundred candidates with the full vectors, so recall depends only on how
+  many are re-ranked. It needs no training; the estimate is a few
+  milliseconds per query at about 1M vectors. A selective filter runs
+  first, and exact distances are computed on its matches.
+- **Phase 2, IVF (inverted file).** Centroids live in memory, and each
+  cluster's codes in their own key range; a query scans the few clusters
+  nearest to it. IVF is chosen over graph indexes (HNSW, DiskANN) because
+  of how RingDB writes:
+  - an insert writes one entry, while a graph insert rewrites dozens of
+    neighbor records, which the log and the overlay would carry;
+  - concurrent graph inserts update the same well-connected nodes, so
+    optimistic transactions would conflict and retry; IVF inserts touch
+    different keys;
+  - a delete is one delete, where graphs need repair;
+  - a cluster is a sequential range read, which the tree does well whether
+    cached or not, while graph search is a chain of random point reads.
+
+  The cost is training: centroids come from k-means over a sample, and the
+  data drifts away from them. Retraining builds a new index in the
+  background, and one transaction swaps it in.
+- **Later, if needed:** a graph index for very high recall beyond about 10M
+  vectors (libSQL keeps an LM-DiskANN graph in B-tree tables, each node
+  storing its neighbors' compressed vectors), and a full-text index kind
+  for hybrid search.
+- **What it needs from storage (M1.5):** borrowed reads, so distances are
+  computed on page bytes without copying, and larger pages or extents: a
+  384-dimension f32 vector takes 1.5 KiB, over the 1 KiB inline limit of
+  4 KiB pages.
+
 ## Target API
 
 ```rust
 let db = Db::open("app.pdb")?;                          // one file, like SQLite
 db.index("users/*/email", Unique)?;
+db.index("docs/*/embedding", Vector(Cosine))?;          // vector search (M2.5)
 
 let mut tx = db.write();
 tx.put("users/42", obj! { name: "Ana", email: "ana@mail.com", address: { city: "Salta" } })?;
@@ -132,6 +183,7 @@ let r = db.read();                                      // lock-free snapshot
 let ana   = r.get("users/42")?;                         // Option<Node>: whole object
 let owner = r.follow("orders/7/customer")?;             // "join" = one hop
 let hit   = r.lookup("users/*/email", "ana@mail.com")?;
+let near  = r.nearest("docs/*/embedding", &query, 10)?; // paths and distances
 ```
 
 `follow` is a method on the reader, not on a value: a `Value::Link` on its
@@ -169,7 +221,8 @@ own has no snapshot to look its target up in.
     **tail** (the rest, or all of a value under a page) goes into 512-byte
     units of shared unit pages, in one or two runs. They are freed when a
     newer message or a delete supersedes the entry. Values may be up to
-    256 MiB.
+    256 MiB. M1.5 replaces the chain with one contiguous run of pages (see
+    "Performance plan").
   - **Units** (`src/storage/format.rs`) are written in place, but only into
     units the last commit does not use, and they are 512-byte aligned, so a
     write never shares a disk sector with live data. That is the assumption
@@ -196,7 +249,8 @@ own has no snapshot to look its target up in.
   - The tree's changed nodes stay in memory until a **checkpoint**, which
     writes them in one copy-on-write commit and records the last included
     transaction in the header. It runs when the log reaches a size threshold,
-    on close, and after recovery. The log is then reset.
+    on close, and after recovery. The log is then reset. A checkpoint syncs
+    four times today; M1.5 brings that to one (see "Performance plan").
   - The log grows in zero-filled chunks, so most appends don't change the
     file size and a durable commit costs one cheap `fdatasync`. On ext4 and
     NVMe that is about 7,000 durable commits/s, against 3,200 for committing
@@ -220,7 +274,9 @@ own has no snapshot to look its target up in.
   pages, and checks it against its CRC at the end. A 64 MiB value written,
   recovered, checkpointed and read back that way peaks at about 1 MiB of
   heap (`tests/large_values.rs`), where it used to be copied four times on
-  the way in. Range iterators and `get` still return whole values.
+  the way in. Range iterators and `get` still return whole values. M1.5
+  streams such values into contiguous runs of the database file instead,
+  written once (see "Performance plan").
   - A blob record is reserved under the log's lock, and its bytes are
     written without it, so a large value does not hold up other commits.
     Later appends skip the reserved space.
@@ -265,14 +321,16 @@ own has no snapshot to look its target up in.
   - Overlay keys can't be read in place (they sit behind the overlay's
     lock), so a chunk copies its slice of them. The first chunk takes 16
     keys and each later one twice as many, up to 256: a short scan copies
-    little, a long one takes few chunks.
+    little, a long one takes few chunks. M1.5's immutable overlay removes
+    the copy.
 - **Read path:** pages are read through a pluggable storage layer
   (`src/storage/vfs.rs`) into a cache with CLOCK eviction
   (`src/storage/cache.rs`). Cached nodes are their pages, read in place:
   reading a page validates it and records where each entry starts, and
   readers binary-search the page and copy out only what they return. This
   halved cold point reads and cut cold scans by 40% against decoding every
-  page into keys and values (`docs/BENCHMARKS.md`). Prefix-compressed path keys are still planned.
+  page into keys and values (`docs/BENCHMARKS.md`). Prefix-compressed path
+  keys, borrowed reads and a lock-free cache come in M1.5.
   Copy-on-write keeps the cache simple: a committed page never changes while
   it is live, so cached nodes never need invalidating. A writer that changes
   a node takes it out of the cache and decodes it; a snapshot that still
@@ -289,7 +347,8 @@ own has no snapshot to look its target up in.
   fixed-size, with a CRC32 over the page id and the payload. Including the id
   catches pages written to the wrong place, not just bit rot. A commit syncs
   the data pages before it writes the header, and pages are copy-on-write, so
-  the old header always points at intact data.
+  the old header always points at intact data. M1.5 replaces the two syncs
+  with one and a checksum-verified commit (see "Performance plan").
 - **Free pages:** a page freed by a transaction is still referenced by the
   last commit, so it becomes reusable only once the next commit is durable.
   - Snapshots of the tree may still read it, so it first waits in **limbo**,
@@ -350,6 +409,7 @@ own has no snapshot to look its target up in.
   publish it by swapping one `Arc`. A reader takes the published tree and
   reads it with no lock held. Its only waits are short ones on in-memory
   maps: the overlay while folded versions are removed, and the page cache.
+  M1.5 removes both (see "Performance plan").
   - The published tree is swapped before the folded versions leave the
     overlay, and reads check the overlay first, so a version is always found
     in one place or the other.
@@ -380,6 +440,79 @@ own has no snapshot to look its target up in.
     backlinks, so the delete and the new link conflict.
   - A required field is checked and written within its own object's paths.
 
+## Performance plan (M1.5)
+
+A design review on 2026-12-20 measured where each benchmark spends its time
+(`docs/BENCHMARKS.md`, "Where the time goes", which also has the expected
+result per row under "Targets"). These changes address it. Each keeps every
+guarantee above: checksums verified on every read, copy-on-write, crash
+consistency, and no mmap. The changes to the file format ship together, as
+one version bump.
+
+- **Syncs dominate writes.** A checkpoint syncs four times: the log before
+  it starts, the data pages, the header, and the log after its reset. Only
+  the middle two order anything. Recovery skips log records the tree
+  already holds, and records left from before a reset fail the new salt,
+  so the first and last syncs protect nothing: dropping them is the first
+  step. Then:
+  - **One sync, with a checksum-verified commit.** The pages, a manifest of
+    their ids and 128-bit hashes, and the header are written and synced
+    once. After an unclean shutdown, opening verifies the manifest's pages;
+    if any fails, it uses the other header slot instead, whose pages
+    copy-on-write never overwrote. The log is reset only after the sync, so
+    the records since that older checkpoint are still there to replay. A page that missed its write still holds
+    older contents with a valid CRC, so the manifest must carry each page's
+    new hash. redb commits this way by default ("1PC+C"). The two-sync
+    commit stays as an option for untrusted input, since a non-cryptographic
+    hash could in theory be forged by an attacker who controls crashes.
+  - Checkpoint pages are allocated in runs and written one run per call,
+    not one page per call.
+  - Checkpoints move to the background, on a second log segment, so commits
+    never wait for one. Writers slow down if checkpoints fall behind.
+- **Large values are written twice and read a page at a time.** Today a
+  value goes to the log, then to overflow pages at the checkpoint, and
+  overwriting it first reads its old chain to find its pages. The plan is
+  **extents**: a large value takes a contiguous run of free pages in the
+  database file and is streamed there when it is put. The log record and
+  the tree keep the run, the length and a checksum.
+  - The run's pages are free in the last checkpoint, so a crash before the
+    commit is durable leaves only free space. Recovery claims the run when
+    it replays the record, once the value's checksum matches; a run that
+    fails ends the log there, as a torn blob does today.
+  - A durable commit that carries a large value syncs the data file before
+    the log: a plain `fsync`, then the log's full flush, which on macOS is
+    still one drive flush.
+  - Reads are one call into the caller's buffer, freeing needs no read, and
+    values never move, so the internal `Stale` lookups go away. Tails under
+    a page can stay in units.
+- **Commits copy each key about four times,** through three maps: the write
+  set, the overlay, and the fold. That is about 60% of the CPU of a large
+  insert and its checkpoint. The commit should take the write set instead of
+  cloning it, and a large transaction should fold by its size, not only
+  every 256 transactions.
+- **Reads copy and lock too much.** Allocating and freeing the returned keys
+  and values takes about half of a hot scan, a point read takes about seven
+  lock operations, and scans copy recent keys out of the overlay under its
+  lock.
+  - **Borrowed reads.** Values and iterator entries borrow from the cached
+    page through a guard that holds the page's `Arc`, so nothing is copied
+    unless the caller copies it. M2's API builds on this, and vector search
+    needs it.
+  - **An immutable overlay.** The overlay becomes a structure readers walk
+    without locks (for example a single-writer skiplist, as in LevelDB and
+    RocksDB), frozen when it is folded. A read transaction captures the
+    overlay and the published tree once, as RocksDB's "super version" does.
+    Iterators then copy no overlay entries and keep their root-to-leaf path
+    from leaf to leaf, since the tree no longer changes under them. Readers
+    stop holding back folds and checkpoints: they keep their old view, whose
+    pages wait in limbo. Write transactions still hold them back, because
+    their conflict checks need the versions newer than their snapshot.
+  - The published tree is swapped atomically, and the page cache is sharded
+    or lock-free.
+- **Memory has no bound under a long reader.** Limits slow writers down or
+  return an error, and metrics report the overlay, the log, pinned blobs and
+  checkpoint times.
+
 ## Security
 
 - At-rest encryption per page (AES-GCM, with a key supplied by the app).
@@ -405,17 +538,34 @@ Rust key-value stores. As far as we know, this exact combination is new: a path
 model with links, constraints and indexes on path patterns, Bε-tree storage,
 multi-writer MVCC, and a single portable file.
 
+The performance plan borrows proven techniques: redb's one-sync commit
+verified by checksums ("1PC+C"), and the immutable memtables and "super
+version" through which RocksDB readers see a consistent state without
+locks. For vectors, libSQL shows that a graph index (LM-DiskANN) can live
+in B-tree tables, and sqlite-vec that brute force over compact codes goes a
+long way for embedded use.
+
 ## Risks
 
 - SQLite is extremely well optimized. Beating it takes careful benchmarking,
   not just good architecture. `benches/compare.rs` runs the same workloads
   on RingDB, SQLite and redb; see `docs/BENCHMARKS.md`.
 - Correctness is the long tail. Crash recovery and concurrent writes need
-  simulation and fuzz testing from day one.
+  simulation and fuzz testing from day one. Most of the performance plan
+  changes recovery or concurrency, so each item ships with its crash sweep,
+  and deterministic simulation moved up to M1.5.
+- Comparisons must be at equal safety. SQLite with `synchronous=OFF` syncs
+  nothing and can corrupt its file on power loss; RingDB without syncs
+  cannot. The benchmark to beat for that mode is SQLite's `NORMAL`.
 
 ## Open questions
 
 - Page size (4 KiB vs 16 KiB) and the size of the Bε-tree node buffers.
+  M1.5 settles the page size by measurement, once keys are prefix-compressed.
+- With extents, whether values between 1/4 page and `blob_threshold` are also
+  streamed to their run at put time, or still go through memory.
+- The vector index's parameters: how many clusters, how many a query scans,
+  how many candidates it re-ranks, and when to retrain.
 - How a link behaves when its target is deleted: reject the delete, cascade it,
   or leave a dangling link. Whichever is chosen needs backlinks (see MVCC).
 - Can a path hold a value and also have children (`users/42 = 5` next to

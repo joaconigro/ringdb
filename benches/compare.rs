@@ -293,9 +293,9 @@ fn insert_batch<E: Engine>(c: &mut Criterion) {
 
     // RingDB's commit only logs the changes and keeps them in memory; the
     // tree is built when they are folded or checkpointed. This group times
-    // that too. (RingDB's checkpoint syncs twice even without durability,
-    // to keep the file consistent. SQLite's, under `synchronous=OFF`, does
-    // not.)
+    // that too. (RingDB's checkpoint syncs even without durability, to keep
+    // the file consistent: four times today, which roadmap M1.5 brings to
+    // one. SQLite's, under `synchronous=OFF`, does not sync.)
     let mut g = c.benchmark_group("insert_10k_then_checkpoint");
     g.throughput(Throughput::Elements(n));
     g.bench_function(E::NAME, |b| {

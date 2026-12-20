@@ -93,9 +93,9 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       tree descents now stop at 64 levels so a cycle cannot hang a read.
 - [x] Benchmarks against SQLite and redb (`criterion`, `benches/compare.rs`,
       results in `docs/BENCHMARKS.md`). RingDB commits about twice as fast
-      as both, and its point reads are the fastest of the three. Scans are
-      4 times slower than redb's, and building the tree at checkpoints
-      costs more than SQLite's inserts.
+      as both, and its point reads are the fastest of the three. Scans were
+      4 times slower than redb's, and checkpoints, which sync four times,
+      cost more than SQLite's unsynced inserts (see M1.5).
 - [x] Scans copy less: a tree chunk holds its root-to-leaf path and a list
       of the items it yields, and copies an entry out only when the
       iterator takes it (values outside their nodes included, under an
@@ -103,6 +103,118 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       start at 16 keys and double up to 256. Scans of 100 keys: 11.8 →
       10.3 µs cached, 16.4 → 13.7 µs cold, and 56 → 21 µs for recent keys
       still in the overlay (`scan_100_of_100k_recent`).
+
+## M1.5: Performance foundations
+
+From the design review of 2026-12-20. `docs/BENCHMARKS.md` has where each
+benchmark spends its time ("Where the time goes") and what these items
+should bring ("Targets"); `docs/DESIGN.md` has the design behind them
+("Performance plan"). The goal is first place on every benchmark row
+except single-threaded durable commits, where every engine waits for one
+disk flush and the best is a tie.
+
+No item may weaken a guarantee: every page and value keeps a checksum
+verified when it is read, writes stay copy-on-write, and there is no mmap.
+The format changes ship together, as one version bump.
+
+Suggested order: the first two items (small), then borrowed reads, before
+M2 builds on the read API, then the format changes, then the rest.
+
+### Commits and checkpoints
+
+- [ ] Checkpoints sync twice instead of four times. The log sync before a
+      checkpoint and the sync after the log reset protect nothing: recovery
+      skips log records the tree already holds, and records from before a
+      reset fail the new salt. The four syncs take 11.8 of the 16.7 ms a
+      checkpoint takes after inserting 10,000 pairs (each `F_FULLFSYNC`
+      costs about 3.4 ms). Extend the crash sweep in `tests/crash_store.rs`.
+- [ ] Write checkpoint pages in runs: allocate them contiguously and write
+      each run with one call. Today every page is its own write: 284 for
+      10,000 pairs (1.8 ms), and 256 per MiB of large value. One 1 MiB write
+      takes 232 µs, against 490 µs as 256 page writes.
+- [ ] One sync per checkpoint, with a checksum-verified commit (what redb
+      calls 1PC+C): write the pages, a manifest of their ids and 128-bit
+      hashes, and the header, then sync once. After an unclean shutdown,
+      verify the manifest's pages and fall back to the other header slot if
+      any fails. Keep the two-sync commit as an option for untrusted input.
+      Format change.
+- [ ] Fewer copies on commit. Each key passes through three `BTreeMap`s
+      (the write set, the overlay, then collect and drain at the fold) and
+      is copied about four times: about 60% of the CPU of inserting 10,000
+      pairs and checkpointing them, where building the pages is under 10%.
+      The commit should take the write set instead of cloning it, and a
+      large transaction should fold by its size, not only every 256
+      transactions.
+- [ ] Background checkpoints on a second log segment, so commits never
+      wait for one, with backpressure when checkpoints fall behind.
+
+### Reads
+
+- [ ] Borrowed reads: `get` returns a guard over the cached page (or takes
+      a closure), and iterators yield entries that borrow from the page
+      instead of two new `Vec`s. Allocating and freeing those take about
+      half of a hot scan. Settle this API before M2 builds on it; vector
+      search needs it too.
+- [ ] An immutable overlay that read transactions hold, like RocksDB's
+      memtables and "super version": a read captures the overlay and the
+      published tree once. Iterators then copy nothing under a lock (100
+      recent keys take 20.6 µs to scan), keep their root-to-leaf path from
+      leaf to leaf instead of descending again, and only write
+      transactions still hold back folds and checkpoints.
+- [ ] Point reads without locks. A `Store::get` takes about seven lock
+      operations today: registering and dropping its snapshot, the overlay,
+      the published tree, and the page cache once per level. Snapshots
+      from the item above, an atomically swapped tree, and a sharded or
+      lock-free page cache remove them.
+
+### Large values
+
+- [ ] Large values in contiguous page runs (extents), written once: stream
+      a value into free pages of the database file when it is put, instead
+      of into the log, and keep its run, length and checksum in the log
+      record and the tree. Checkpoints stop copying values (a 1 MiB put
+      now writes the value twice and spends 70% of its time in syncs),
+      freeing a value needs no read (overwriting one now reads its whole
+      chain to find its pages), and a read is one call into the caller's
+      buffer: 69 µs for 1 MiB with its checksum, against 208 µs now as 257
+      page reads. Format change.
+
+### Format
+
+- [ ] Prefix-compressed keys in pages, and truncated pivots: path keys
+      share long prefixes, so pages hold more entries and scans read fewer
+      of them.
+- [ ] Room for the encryption and compression flags (M4), so they need no
+      further format change.
+- [ ] Choose the page size (4, 8 or 16 KiB) by measurement once keys are
+      prefix-compressed. Larger pages help scans, inline values and
+      vectors: a 384-dimension f32 vector takes 1.5 KiB, over the 1 KiB
+      inline limit of 4 KiB pages.
+
+### Reliability
+
+- [ ] Bound memory and log growth. A reader left open holds back folds and
+      checkpoints, so the overlay, the tree's in-memory nodes and the log
+      grow without limit. Add limits that slow writers down or return an
+      error, and metrics (overlay size, log size, pinned blobs, checkpoint
+      time).
+- [ ] Online backup: pin a snapshot and stream its pages to a new file.
+- [ ] Deterministic simulation testing with injected crashes and disk
+      faults (moved up from M4): the items above add concurrency and
+      recovery paths.
+
+### Benchmarks
+
+- [ ] Compare at equal safety: add SQLite with `synchronous=NORMAL`, which
+      like RingDB without syncs can lose recent commits but never corrupts
+      the file. The current SQLite setting (`OFF`) can corrupt the file on
+      power loss, and in exchange syncs nothing, even at checkpoints.
+- [ ] More workloads: concurrent durable commits (group commit), reads
+      under a busy writer, a dataset larger than the cache, latency
+      percentiles, and Linux runs.
+- [x] Keep the review's I/O counter (`examples/io_profile.rs`): a
+      `Storage` wrapper that counts each workload's syncs, writes and reads
+      and the time they take, so every item above can show its effect.
 
 ## M2: Path model
 
@@ -121,6 +233,33 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [ ] Constraints on path patterns (required, type)
 - [ ] Opt-in serializable isolation (read-set validation)
 
+## M2.5: Vector search
+
+Embeddings stored at paths, and a vector index whose entries are ordinary
+keys in the same tree, written in the transaction that writes the vector:
+the index is atomic with the data, matches each reader's snapshot, survives
+crashes, and stays in the one file, WebAssembly included. It builds on
+M1.5's borrowed reads and on M2's indexes and constraints. Design:
+"Vectors" in `docs/DESIGN.md`.
+
+- [ ] `Vector` value type: f32 first, then f16, int8 and bit vectors. A
+      constraint fixes a pattern's dimensions
+      (`docs/*/embedding: Vector(384)`).
+- [ ] Distance kernels (cosine, dot product, L2, Hamming) using NEON, AVX2
+      and WebAssembly SIMD, with a portable fallback.
+- [ ] Vector index, phase 1: brute force over compact codes (1 bit or 1
+      byte per dimension) kept in one key range, re-ranking the best
+      candidates with the full vectors. `nearest(pattern, query, k)`
+      returns paths and distances. A selective prefix or index filter runs
+      first, and exact distances are computed on its matches.
+- [ ] Phase 2: IVF. Centroids in memory, each cluster's codes in their own
+      key range, and a query scans a few clusters. Centroids are retrained
+      in the background into a new index that one transaction swaps in.
+- [ ] Bulk loading, to index existing data quickly.
+- [ ] Later, if workloads need it: a graph index for very high recall
+      beyond about 10M vectors (libSQL keeps an LM-DiskANN graph in B-tree
+      tables), and a full-text index kind for hybrid search.
+
 ## M3: Portability
 
 - [ ] C ABI and header file
@@ -131,8 +270,6 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 
 - [ ] Give free pages at the end of the file back to the OS (truncate after
       the header that stops using them is durable), plus an explicit compact
-
 - [ ] Encryption at rest (AES-GCM per page and per log record, new format
       version)
 - [ ] Shared multi-process access (readers alongside a writer)
-- [ ] Deterministic simulation testing with injected crashes and disk faults

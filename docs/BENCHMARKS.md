@@ -20,7 +20,8 @@ cargo bench --bench compare -- scan    # groups whose name has "scan"
   SQLite `synchronous=OFF`, and redb `Durability::None`. The guarantees
   differ: RingDB still syncs at checkpoints, so a crash loses recent
   commits but never corrupts the file, while SQLite with `synchronous=OFF`
-  can corrupt its database on power loss.
+  can corrupt its database on power loss. SQLite with `synchronous=NORMAL`
+  matches RingDB's guarantee; adding it is on the roadmap (M1.5).
 - SQLite stores the pairs in a `WITHOUT ROWID` table, so its primary key
   B-tree holds them directly, as the other two do.
 - The read groups preload 100,000 keys and then checkpoint (RingDB, and
@@ -35,7 +36,7 @@ Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
 rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
 
 | Workload | RingDB | SQLite | redb |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Insert 10,000 pairs in one transaction | **3.6 ms** (2.8 M/s) | 8.5 ms (1.2 M/s) | 22.0 ms (0.45 M/s) |
 | Same, then checkpoint | 20.3 ms (0.49 M/s) | **9.0 ms** (1.1 M/s) | 25.1 ms (0.40 M/s) |
 | Commit 1 put, no sync | **5.8 µs** (173 k/s) | 11.0 µs (91 k/s) | 10.5 µs (95 k/s) |
@@ -57,10 +58,11 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
 - **Durable commits are bound by the sync**, about 3 ms for `F_FULLFSYNC`
   on this machine, for all three. Concurrent RingDB commits share syncs
   (group commit), which this single-threaded benchmark does not show.
-- **Building the tree costs RingDB more than SQLite.** Timing the checkpoint
-  too, the bulk insert takes 20 ms against SQLite's 9 ms. About 9 ms of
-  that is three full syncs, which SQLite skips under `synchronous=OFF`; the
-  rest is the tree.
+- **Checkpoints cost RingDB more than SQLite's unsynced inserts.** Timing
+  the checkpoint too, the bulk insert takes 20 ms against SQLite's 9 ms.
+  Most of the difference is syncs: a checkpoint syncs four times (11.8 of
+  its 16.7 ms, below), which SQLite skips under `synchronous=OFF`. Building
+  the tree takes only about 2.6 ms of CPU.
 - **Point reads are the fastest of the three**, hot or cold. Cached nodes
   are their pages, read in place: a read binary-searches each page on its
   path and copies out only the value. Reading nodes in place instead of
@@ -75,15 +77,65 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
   two. What remains is mostly the API: RingDB's iterator returns owned
   keys and values, two allocations per entry, while redb's returns
   entries straight from its pages, and this benchmark doesn't copy them.
+  Allocating and freeing those take about half of a hot scan.
 - **Scans of recent commits cost about twice as much.** Before the
   checkpoint, the 100,000 keys of ten large transactions are all in the
   overlay (a fold needs 256 transactions). Overlay entries sit behind its
   lock, so each chunk copies its slice of them, however few the iterator
   takes. Slices used to be 256 keys: 56 µs per 100 keys. They now start
   at 16 and double, so 100 keys copy 112 overlay entries: 20.6 µs.
-- **Large values pay for checkpoints.** Every 4 MiB of log
-  (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
-  values into pages and syncs. Without checkpoints, 1 MiB puts run at
-  about 4.5 GiB/s, and a checkpoint copies at about 2.6 GB/s in memory, so
-  the syncs and the second write dominate. A larger `checkpoint_bytes`
-  spreads them over more data.
+- **Large values pay for checkpoints and page-sized I/O.** Every 4 MiB of
+  log (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
+  values into pages and syncs. With 1 MiB puts that is a checkpoint every
+  4 puts, at four syncs each: 70% of the time. Each value is written twice
+  (to the log, then to pages, one write call per page), and overwriting a
+  value first reads its old chain of pages to find which ones to free. A
+  larger `checkpoint_bytes` spreads the syncs over more data.
+- **Large reads go a page at a time.** Getting a 1 MiB value takes 257
+  read calls. One call for the whole value takes 61 µs, 69 µs with its
+  checksum, against redb's 99 µs.
+
+## Where the time goes
+
+Measured on 2026-12-20 for the design review behind roadmap M1.5, on the
+machine above, with `examples/io_profile.rs`
+(`cargo run --release --example io_profile`). It wraps `FileStorage` in a
+`Storage` that counts calls, bytes and the time each call takes, and runs
+each workload on its own. CPU shares come from macOS `sample` on its
+`spin-*` modes, which loop one workload. The CPU split of the insert runs on
+`MemStorage`, so it has no system calls.
+Times differ a little from the criterion medians above.
+
+| Workload | Time | Where it goes |
+| --- | --- | --- |
+| Insert 10,000 pairs, then checkpoint (no sync) | 5.0 ms commit, 16.7 ms checkpoint | Checkpoint: four syncs 11.8 ms (data file 6.7, log 5.1), 284 page writes 1.8 ms, about 2.6 ms of CPU. Of the CPU of commit and checkpoint together, about 60% moves keys through the write set, the overlay and the fold; building pages is under 10%. |
+| Put a 1 MiB value, no sync | 4.6 ms | Syncs 70% (one checkpoint every 4 puts, four syncs each). 259 page writes per put, 0.66 ms. Reading the old value's 256 pages to free them, 0.19 ms. |
+| Get a 1 MiB value | 232 µs | 257 read calls, 160 µs. |
+| Scan 100 keys, cached | 9.4 µs | About half is allocating and freeing the returned keys and values; the rest finds leaves, merges and compares keys. |
+| Same, 256 KiB cache | 13.4 µs | 4.2 page reads per scan, 0.53 µs each. |
+| Get a random key, cached | 0.61 µs | No I/O. Reading the code: about seven lock operations per read (the snapshot registry twice, the overlay, the published tree, the page cache once per level). |
+
+Other measurements on this machine: crc32fast checksums 35 to 48 GB/s (not
+a bottleneck), one `F_FULLFSYNC` about 3.4 ms, and 1 MiB written in one call
+232 µs against 490 µs as 256 page-sized calls.
+
+## Targets
+
+What the M1.5 items should bring, row by row. Each estimate adds up the
+measured parts above that an item removes or keeps; none comes from a
+prototype. Single-threaded durable commits are the one row no design can
+win: every engine waits for one disk flush.
+
+| Workload | RingDB now | Fastest now | M1.5 items | Estimate |
+| --- | --- | --- | --- | --- |
+| Insert 10,000 pairs in one transaction | 3.6 ms | RingDB | Fewer copies on commit | ~3 ms |
+| Same, then checkpoint | 20.3 ms | SQLite 9.0 ms, with no syncs | One sync per checkpoint, pages written in runs, fewer copies | ~9 ms: even with SQLite at `OFF`, and ahead at equal safety (to be measured with `NORMAL`) |
+| Commit 1 put, no sync | 5.8 µs | RingDB | | Same |
+| Commit 1 put, durable | 3.0 ms | SQLite 2.8 ms | A concurrent benchmark | A tie alone; ahead with concurrent writers (group commit) |
+| Get a random key of 100,000 | 0.63 µs | RingDB | Point reads without locks, borrowed reads | ~0.45 µs |
+| Same, 256 KiB cache | 1.67 µs | RingDB | Same, and prefix-compressed keys | Faster |
+| Scan 100 keys from a random one | 10.3 µs | redb 3.3 µs | Borrowed reads, an immutable overlay (the path kept from leaf to leaf) | ~4 µs: close to redb, not sure to pass it |
+| Same, 256 KiB cache | 13.7 µs | redb 11.7 µs | Borrowed reads, prefix-compressed keys | ~9 µs |
+| Same, recent keys | 20.6 µs | redb 3.3 µs | An immutable overlay, borrowed reads | ~4 to 5 µs |
+| Put a 1 MiB value, no sync | 4.6 ms | redb 0.60 ms | Extents written once, fewer syncs | ~0.3 ms |
+| Get a 1 MiB value | 208 µs | redb 99 µs | Extents (one read call) | ~70 µs |
