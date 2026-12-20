@@ -38,8 +38,10 @@
 //! A range is streamed ([`BeTree::iter`]) in **chunks** of one leaf's key
 //! range each ([`BeTree::range_chunk`]): the chunk ends at the leaf's upper
 //! pivot, and the next chunk seeks from there. A chunk only visits one
-//! root-to-leaf path, and holds nothing between chunks, so a caller can
-//! release its locks in between. Reverse ranges ([`BeTree::iter_rev`],
+//! root-to-leaf path and holds no lock, so a caller can release its locks
+//! in between. It keeps that path's nodes (immutable, shared) and a list of
+//! the items it yields, merged across levels without copying them, and
+//! copies an entry out only when it is taken. Reverse ranges ([`BeTree::iter_rev`],
 //! [`BeTree::range_chunk_rev`]) mirror this: a chunk starts at the lower
 //! pivot of the leaf that holds the end of the range, and the next one ends
 //! just before it.
@@ -527,6 +529,22 @@ impl PageNode {
         Msg::Put(r.value(vl).expect("validated when the page was read"))
     }
 
+    /// Whether buffered message `i` is a put.
+    fn msg_is_put(&self, i: usize) -> bool {
+        self.page[self.items[i] as usize] == TAG_PUT
+    }
+
+    /// Whether the value of leaf entry or put `i` is held in the page.
+    fn value_in_page(&self, i: usize) -> bool {
+        let at = self.items[i] as usize;
+        let vl_at = if self.leaf {
+            at + 2
+        } else {
+            at + 3 + self.u16_at(at + 1)
+        };
+        self.u16_at(vl_at) as u16 != OVERFLOW_MARK
+    }
+
     /// The node, decoded, for a writer to change.
     fn to_node(&self) -> Node {
         let n = self.items.len();
@@ -605,6 +623,30 @@ impl NodeRef {
                 Node::Leaf { .. } => unreachable!("only internal nodes have messages"),
             },
             NodeRef::Page(p) => p.msg(i),
+        }
+    }
+
+    fn msg_is_put(&self, i: usize) -> bool {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Internal { buffer, .. } => matches!(buffer[i].1, Msg::Put(_)),
+                Node::Leaf { .. } => unreachable!("only internal nodes have messages"),
+            },
+            NodeRef::Page(p) => p.msg_is_put(i),
+        }
+    }
+
+    /// Whether the value of leaf entry or put `i` is held in the node, so
+    /// reading it later needs no pages but the node's own.
+    fn value_in_node(&self, i: usize) -> bool {
+        match self {
+            NodeRef::Mem(n) => match &**n {
+                Node::Leaf { entries } => matches!(entries[i].1, Stored::Inline(_)),
+                Node::Internal { buffer, .. } => {
+                    matches!(buffer[i].1, Msg::Put(Stored::Inline(_)) | Msg::Delete)
+                }
+            },
+            NodeRef::Page(p) => p.value_in_page(i),
         }
     }
 
@@ -850,21 +892,124 @@ struct Piece {
     child: Child,
 }
 
-/// Part of a range: see [`BeTree::range_chunk`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Chunk {
-    /// Entries in key order, or in descending order for a reverse chunk.
-    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+/// Part of a range: see [`BeTree::range_chunk`]. It holds the nodes on one
+/// root-to-leaf path and which of their items it yields, and copies an
+/// entry out of its node only when the entry is taken: a caller that takes
+/// a few entries of a chunk pays for those few. Values stored outside their
+/// nodes are read when taken too, so a chunk that has any pins the tree's
+/// pages (as a [`TreeSnapshot`] does) until it is dropped.
+pub struct Chunk<S: Storage> {
+    shared: Option<Arc<Shared<S>>>,
+    /// The path, root first. Only nodes with picked items are read from.
+    nodes: Vec<NodeRef>,
+    /// The leaf entries and buffered puts the chunk yields, in its order.
+    picks: Vec<Pick>,
+    /// The next pick to yield.
+    pos: usize,
+    /// The epoch pinned while the chunk lives, if it has values outside
+    /// their nodes.
+    pin: Option<u64>,
     /// Where the rest of the range starts (inclusive), if it may hold more.
     /// For a reverse chunk, where the rest ends (exclusive).
     pub rest: Option<Vec<u8>>,
 }
 
+/// A leaf entry or buffered message: `node` indexes the chunk's path.
+#[derive(Debug, Clone, Copy)]
+struct Pick {
+    node: u32,
+    item: u32,
+}
+
+impl<S: Storage> Chunk<S> {
+    pub(crate) fn empty() -> Self {
+        Chunk {
+            shared: None,
+            nodes: Vec::new(),
+            picks: Vec::new(),
+            pos: 0,
+            pin: None,
+            rest: None,
+        }
+    }
+
+    /// Entries not yet taken.
+    pub fn len(&self) -> usize {
+        self.picks.len() - self.pos
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The key of the next entry, without copying it.
+    pub fn peek_key(&self) -> Option<&[u8]> {
+        let p = self.picks.get(self.pos)?;
+        Some(self.nodes[p.node as usize].item_key(p.item as usize))
+    }
+
+    /// Skips the next entry without copying it.
+    pub fn skip_entry(&mut self) {
+        self.pos = (self.pos + 1).min(self.picks.len());
+    }
+
+    /// Takes the next entry. The key comes back even if reading the value
+    /// fails, so a caller can look the value up again.
+    pub fn next_entry(&mut self) -> Option<(Vec<u8>, Result<Vec<u8>>)> {
+        let p = *self.picks.get(self.pos)?;
+        self.pos += 1;
+        let (node, i) = (&self.nodes[p.node as usize], p.item as usize);
+        let key = node.item_key(i).to_vec();
+        let stored = if node.is_leaf() {
+            node.entry_value(i)
+        } else {
+            match node.msg(i) {
+                Msg::Put(v) => v,
+                Msg::Delete => unreachable!("deletes are never picked"),
+            }
+        };
+        let shared = self.shared.as_ref().expect("a chunk with picks has a tree");
+        Some((key, shared.resolve(stored)))
+    }
+}
+
+impl<S: Storage> Iterator for Chunk<S> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (key, value) = self.next_entry()?;
+        Some(value.map(|v| (key, v)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
+}
+
+impl<S: Storage> Drop for Chunk<S> {
+    fn drop(&mut self) {
+        if let (Some(shared), Some(epoch)) = (&self.shared, self.pin) {
+            shared.unpin(epoch);
+        }
+    }
+}
+
+impl<S: Storage> std::fmt::Debug for Chunk<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chunk")
+            .field("len", &self.len())
+            .field("rest", &self.rest)
+            .finish()
+    }
+}
+
 /// A streaming range read over a tree or a snapshot: see [`BeTree::iter`].
 pub struct Iter<'a, S: Storage> {
-    shared: &'a Shared<S>,
+    shared: &'a Arc<Shared<S>>,
     root: &'a Option<Child>,
-    buf: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    /// The epoch of the snapshot read, or `None` for the tree itself.
+    epoch: Option<u64>,
+    buf: Chunk<S>,
     /// The bound the next chunk moves from: the start going forward, the end
     /// in reverse. `None` once the range is exhausted.
     next: Option<Bound<Vec<u8>>>,
@@ -879,26 +1024,33 @@ impl<S: Storage> Iterator for Iter<'_, S> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(entry) = self.buf.next() {
-                return Some(Ok(entry));
+                if entry.is_err() {
+                    self.next = None;
+                    self.buf = Chunk::empty();
+                }
+                return Some(entry);
             }
             let from = self.next.take()?;
             let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
             let chunk = if self.rev {
-                self.shared.range_chunk_rev(self.root, fixed, moving)
+                self.shared
+                    .range_chunk_rev(self.root, fixed, moving, self.epoch)
             } else {
-                self.shared.range_chunk(self.root, moving, fixed)
+                self.shared
+                    .range_chunk(self.root, moving, fixed, self.epoch)
             };
             match chunk {
-                Ok(chunk) => {
-                    self.buf = chunk.entries.into_iter();
+                Ok(mut chunk) => {
                     let edge = if self.rev {
                         Bound::Excluded
                     } else {
                         Bound::Included
                     };
-                    self.next = chunk.rest.map(edge);
+                    self.next = chunk.rest.take().map(edge);
+                    self.buf = chunk;
                     if let Err(e) = no_stall(&self.next, &from) {
-                        self.buf = Vec::new().into_iter();
+                        self.buf = Chunk::empty();
+                        self.next = None;
                         return Some(Err(e));
                     }
                 }
@@ -1140,24 +1292,27 @@ impl<S: Storage> Shared<S> {
         }
     }
 
+    /// The first non-empty part of a range: see [`BeTree::range_chunk`].
+    /// A chunk that holds values outside their nodes pins `epoch` (the
+    /// epoch of the snapshot read), or a new epoch for the tree itself.
     fn range_chunk(
-        &self,
+        self: &Arc<Self>,
         root: &Option<Child>,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
-    ) -> Result<Chunk> {
+        epoch: Option<u64>,
+    ) -> Result<Chunk<S>> {
         let Some(root) = root else {
-            return Ok(Chunk::default());
+            return Ok(Chunk::empty());
         };
         let mut start = start.map(<[u8]>::to_vec);
         loop {
             if crate::storage::is_empty_range(as_slice(&start), end) {
-                return Ok(Chunk::default());
+                return Ok(Chunk::empty());
             }
+            let (path, hi) = self.path_from(root, as_slice(&start))?;
             // Stop at the leaf's upper pivot, if the range goes past it.
-            let hi = self
-                .leaf_upper_bound(root, as_slice(&start))?
-                .filter(|hi| before_end(hi, end));
+            let hi = hi.filter(|hi| before_end(hi, end));
             // The next chunk must start past this one, or a damaged tree
             // could make an iterator loop forever.
             if let (Some(hi), Bound::Included(s) | Bound::Excluded(s)) = (&hi, &start)
@@ -1171,24 +1326,22 @@ impl<S: Storage> Shared<S> {
                 Some(hi) => Bound::Excluded(hi.as_slice()),
                 None => end,
             };
-            let entries = self
-                .collect(root, as_slice(&start), chunk_end)?
-                .into_iter()
-                .map(|(k, v)| Ok((k, self.resolve(v)?)))
-                .collect::<Result<Vec<_>>>()?;
+            let picks = pick(&path, as_slice(&start), chunk_end);
             match hi {
-                Some(hi) if entries.is_empty() => start = Bound::Included(hi),
-                rest => return Ok(Chunk { entries, rest }),
+                Some(hi) if picks.is_empty() => start = Bound::Included(hi),
+                rest => return Ok(self.chunk(path, picks, rest, epoch)),
             }
         }
     }
 
-    /// The upper bound (exclusive) of the leaf that holds the first keys
-    /// after `start`, or `None` for the last leaf.
-    fn leaf_upper_bound(&self, root: &Child, start: Bound<&[u8]>) -> Result<Option<Key>> {
+    /// The path from `root` to the leaf that holds the first keys after
+    /// `start`, and that leaf's upper bound (exclusive), or `None` for the
+    /// last leaf.
+    fn path_from(&self, root: &Child, start: Bound<&[u8]>) -> Result<(Vec<NodeRef>, Option<Key>)> {
         let mut hi = None;
         let mut node = self.load(root)?;
         let mut depth = 1;
+        let mut path = Vec::new();
         while !node.is_leaf() {
             let i = match start {
                 // Keys after an excluded `s` start in the same child as `s`.
@@ -1200,32 +1353,34 @@ impl<S: Storage> Shared<S> {
             if i < node.pivot_count() {
                 hi = Some(node.pivot(i).to_vec());
             }
-            node = self.descend(&node.child(i), &mut depth)?;
+            let child = self.descend(&node.child(i), &mut depth)?;
+            path.push(std::mem::replace(&mut node, child));
         }
-        Ok(hi)
+        path.push(node);
+        Ok((path, hi))
     }
 
     /// The mirror of [`Shared::range_chunk`]: the last non-empty part of the
     /// range, in descending key order. `rest` is where the rest of the range
     /// ends (exclusive).
     fn range_chunk_rev(
-        &self,
+        self: &Arc<Self>,
         root: &Option<Child>,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
-    ) -> Result<Chunk> {
+        epoch: Option<u64>,
+    ) -> Result<Chunk<S>> {
         let Some(root) = root else {
-            return Ok(Chunk::default());
+            return Ok(Chunk::empty());
         };
         let mut end = end.map(<[u8]>::to_vec);
         loop {
             if crate::storage::is_empty_range(start, as_slice(&end)) {
-                return Ok(Chunk::default());
+                return Ok(Chunk::empty());
             }
+            let (path, lo) = self.path_to(root, as_slice(&end))?;
             // Stop at the leaf's lower pivot, if the range goes below it.
-            let lo = self
-                .leaf_lower_bound(root, as_slice(&end))?
-                .filter(|lo| !ends_before(lo, start));
+            let lo = lo.filter(|lo| !ends_before(lo, start));
             // The next chunk must end below this one, or a damaged tree
             // could make an iterator loop forever.
             if let Some(lo) = &lo {
@@ -1244,25 +1399,23 @@ impl<S: Storage> Shared<S> {
                 Some(lo) => Bound::Included(lo.as_slice()),
                 None => start,
             };
-            let entries = self
-                .collect(root, chunk_start, as_slice(&end))?
-                .into_iter()
-                .rev()
-                .map(|(k, v)| Ok((k, self.resolve(v)?)))
-                .collect::<Result<Vec<_>>>()?;
+            let mut picks = pick(&path, chunk_start, as_slice(&end));
+            picks.reverse();
             match lo {
-                Some(lo) if entries.is_empty() => end = Bound::Excluded(lo),
-                rest => return Ok(Chunk { entries, rest }),
+                Some(lo) if picks.is_empty() => end = Bound::Excluded(lo),
+                rest => return Ok(self.chunk(path, picks, rest, epoch)),
             }
         }
     }
 
-    /// The lower bound (inclusive) of the leaf that holds the last keys
-    /// before `end`, or `None` for the first leaf.
-    fn leaf_lower_bound(&self, root: &Child, end: Bound<&[u8]>) -> Result<Option<Key>> {
+    /// The path from `root` to the leaf that holds the last keys before
+    /// `end`, and that leaf's lower bound (inclusive), or `None` for the
+    /// first leaf.
+    fn path_to(&self, root: &Child, end: Bound<&[u8]>) -> Result<(Vec<NodeRef>, Option<Key>)> {
         let mut lo = None;
         let mut node = self.load(root)?;
         let mut depth = 1;
+        let mut path = Vec::new();
         while !node.is_leaf() {
             // Child i holds keys in [pivots[i-1], pivots[i]).
             let i = match end {
@@ -1274,9 +1427,57 @@ impl<S: Storage> Shared<S> {
             if i > 0 {
                 lo = Some(node.pivot(i - 1).to_vec());
             }
-            node = self.descend(&node.child(i), &mut depth)?;
+            let child = self.descend(&node.child(i), &mut depth)?;
+            path.push(std::mem::replace(&mut node, child));
         }
-        Ok(lo)
+        path.push(node);
+        Ok((path, lo))
+    }
+
+    /// A chunk of `picks` from `path`. It pins an epoch if it holds values
+    /// outside their nodes, so their pages stay as they are until it has
+    /// read them: the epoch of the snapshot read, or a new one for the
+    /// tree itself.
+    fn chunk(
+        self: &Arc<Self>,
+        path: Vec<NodeRef>,
+        picks: Vec<Pick>,
+        rest: Option<Key>,
+        epoch: Option<u64>,
+    ) -> Chunk<S> {
+        let outside = picks
+            .iter()
+            .any(|p| !path[p.node as usize].value_in_node(p.item as usize));
+        Chunk {
+            shared: Some(self.clone()),
+            nodes: path,
+            picks,
+            pos: 0,
+            pin: outside.then(|| self.pin(epoch)),
+            rest,
+        }
+    }
+
+    /// Pins `epoch`, or a new epoch, as a snapshot does. Pages freed from
+    /// then on are not reused until [`Shared::unpin`].
+    fn pin(&self, epoch: Option<u64>) -> u64 {
+        let mut epochs = lock(&self.epochs);
+        let epoch = epoch.unwrap_or_else(|| {
+            epochs.next += 1;
+            epochs.next - 1
+        });
+        *epochs.live.entry(epoch).or_default() += 1;
+        epoch
+    }
+
+    fn unpin(&self, epoch: u64) {
+        let mut epochs = lock(&self.epochs);
+        if let Some(n) = epochs.live.get_mut(&epoch) {
+            *n -= 1;
+            if *n == 0 {
+                epochs.live.remove(&epoch);
+            }
+        }
     }
 
     /// Loads the child one level below `depth`, and counts the level. A
@@ -1291,48 +1492,51 @@ impl<S: Storage> Shared<S> {
         }
         self.load(child)
     }
+}
 
-    fn collect(
-        &self,
-        child: &Child,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-    ) -> Result<Vec<(Key, Stored)>> {
-        self.collect_below(child, start, end, 0)
-    }
-
-    /// Collects the subtree at `child`, which is one level below `depth`.
-    fn collect_below(
-        &self,
-        child: &Child,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        mut depth: usize,
-    ) -> Result<Vec<(Key, Stored)>> {
-        let node = self.descend(child, &mut depth)?;
-        // The items within the bounds, found by binary search: keys are
-        // sorted, so each bound holds for a prefix of them.
-        let lo = node.item_partition(|k| !after_start(k, start));
-        let hi = node.item_partition(|k| before_end(k, end)).max(lo);
-        if node.is_leaf() {
-            return Ok((lo..hi)
-                .map(|i| (node.item_key(i).to_vec(), node.entry_value(i)))
-                .collect());
+/// The items of `path` (root first, a leaf last) that a range read from
+/// `start` to `end` returns, in key order, without copying any. The bounds
+/// must lie within the leaf's key range. Each node's messages are newer
+/// than everything below it, so they are merged in from the leaf up: a put
+/// replaces the item below it, a delete hides it.
+fn pick(path: &[NodeRef], start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Pick> {
+    let within = |n: &NodeRef| {
+        let lo = n.item_partition(|k| !after_start(k, start));
+        let hi = n.item_partition(|k| before_end(k, end)).max(lo);
+        lo..hi
+    };
+    let key = |p: &Pick| path[p.node as usize].item_key(p.item as usize);
+    let leaf = path.len() - 1;
+    let mut picks: Vec<Pick> = within(&path[leaf])
+        .map(|i| Pick {
+            node: leaf as u32,
+            item: i as u32,
+        })
+        .collect();
+    for (level, node) in path[..leaf].iter().enumerate().rev() {
+        let msgs = within(node);
+        if msgs.is_empty() {
+            continue;
         }
-        // Child i holds keys in [pivots[i-1], pivots[i]): the children from
-        // the first not wholly below `start` to the last not above `end`.
-        let first = node.pivot_partition(|p| ends_before(p, start));
-        let last = node.pivot_partition(|p| before_end(p, end));
-        let mut out = Vec::new();
-        for i in first..=last {
-            out.extend(self.collect_below(&node.child(i), start, end, depth)?);
+        let mut out = Vec::with_capacity(picks.len() + msgs.len());
+        let mut below = picks.into_iter().peekable();
+        for i in msgs {
+            let k = node.item_key(i);
+            while let Some(p) = below.next_if(|p| key(p) < k) {
+                out.push(p);
+            }
+            below.next_if(|p| key(p) == k);
+            if node.msg_is_put(i) {
+                out.push(Pick {
+                    node: level as u32,
+                    item: i as u32,
+                });
+            }
         }
-        let msgs = (lo..hi)
-            .map(|i| (node.item_key(i).to_vec(), node.msg(i)))
-            .collect();
-        // Read-only: what the messages supersede stays allocated.
-        Ok(merge_into_entries(out, msgs, &mut Vec::new()))
+        out.extend(below);
+        picks = out;
     }
+    picks
 }
 
 /// A read-only view of a tree as it was when [`BeTree::snapshot`] took it.
@@ -1378,22 +1582,33 @@ impl<S: Storage> TreeSnapshot<S> {
 
     /// Streams the `(key, value)` pairs within the bounds, in key order.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
-        Iter::new(&self.shared, &self.root, start, end, false)
+        Iter::new(
+            &self.shared,
+            &self.root,
+            Some(self.epoch),
+            start,
+            end,
+            false,
+        )
     }
 
     /// Streams the `(key, value)` pairs within the bounds, last key first.
     pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
-        Iter::new(&self.shared, &self.root, start, end, true)
+        Iter::new(&self.shared, &self.root, Some(self.epoch), start, end, true)
     }
 
-    /// See [`BeTree::range_chunk`].
-    pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
-        self.shared.range_chunk(&self.root, start, end)
+    /// See [`BeTree::range_chunk`]. The chunk may outlive the snapshot: if
+    /// it holds values outside their nodes, it pins the snapshot's pages
+    /// itself.
+    pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk<S>> {
+        self.shared
+            .range_chunk(&self.root, start, end, Some(self.epoch))
     }
 
     /// See [`BeTree::range_chunk_rev`].
-    pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
-        self.shared.range_chunk_rev(&self.root, start, end)
+    pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk<S>> {
+        self.shared
+            .range_chunk_rev(&self.root, start, end, Some(self.epoch))
     }
 }
 
@@ -1501,20 +1716,15 @@ impl<S: Storage> ValueCursor<S> {
 
 impl<S: Storage> Drop for TreeSnapshot<S> {
     fn drop(&mut self) {
-        let mut epochs = lock(&self.shared.epochs);
-        if let Some(n) = epochs.live.get_mut(&self.epoch) {
-            *n -= 1;
-            if *n == 0 {
-                epochs.live.remove(&self.epoch);
-            }
-        }
+        self.shared.unpin(self.epoch);
     }
 }
 
 impl<'a, S: Storage> Iter<'a, S> {
     fn new(
-        shared: &'a Shared<S>,
+        shared: &'a Arc<Shared<S>>,
         root: &'a Option<Child>,
+        epoch: Option<u64>,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         rev: bool,
@@ -1523,7 +1733,8 @@ impl<'a, S: Storage> Iter<'a, S> {
         Iter {
             shared,
             root,
-            buf: Vec::new().into_iter(),
+            epoch,
+            buf: Chunk::empty(),
             next: Some(moving.map(<[u8]>::to_vec)),
             fixed: fixed.map(<[u8]>::to_vec),
             rev,
@@ -1608,14 +1819,10 @@ impl<S: Storage> BeTree<S> {
     /// A read-only view of the tree as it is now, uncommitted changes
     /// included, for reading while the tree changes (from other threads too).
     pub fn snapshot(&self) -> TreeSnapshot<S> {
-        let mut epochs = lock(&self.shared.epochs);
-        let epoch = epochs.next;
-        epochs.next += 1;
-        *epochs.live.entry(epoch).or_default() += 1;
         TreeSnapshot {
             shared: self.shared.clone(),
             root: self.root.clone(),
-            epoch,
+            epoch: self.shared.pin(None),
         }
     }
 
@@ -1726,29 +1933,33 @@ impl<S: Storage> BeTree<S> {
     /// Streams the `(key, value)` pairs with a key within the bounds, in key
     /// order, one leaf's worth at a time.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
-        Iter::new(&self.shared, &self.root, start, end, false)
+        Iter::new(&self.shared, &self.root, None, start, end, false)
     }
 
     /// Streams the same pairs as [`BeTree::iter`], last key first, one
     /// leaf's worth at a time. Reading the last few keys of a range costs
     /// about one path from the root.
     pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, S> {
-        Iter::new(&self.shared, &self.root, start, end, true)
+        Iter::new(&self.shared, &self.root, None, start, end, true)
     }
 
     /// The first non-empty part of a range: the entries from `start` up to
     /// the upper bound of the leaf that holds `start`, or a later leaf if
     /// that part is empty. `rest` says where to continue.
-    pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
-        self.shared.range_chunk(&self.root, start, end)
+    ///
+    /// The chunk copies an entry out only when it is taken. It may outlive
+    /// this borrow of the tree: if it holds values outside their nodes, it
+    /// pins their pages, as a snapshot would.
+    pub fn range_chunk(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk<S>> {
+        self.shared.range_chunk(&self.root, start, end, None)
     }
 
     /// The last non-empty part of a range, in descending order: the entries
     /// from the lower bound of the leaf that holds the end of the range up
     /// to `end`, or an earlier leaf if that part is empty. The rest of the
     /// range ends just before `rest` (exclusive).
-    pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk> {
-        self.shared.range_chunk_rev(&self.root, start, end)
+    pub fn range_chunk_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Chunk<S>> {
+        self.shared.range_chunk_rev(&self.root, start, end, None)
     }
 
     // ---- writes ----
@@ -3055,6 +3266,72 @@ mod tests {
     }
 
     #[test]
+    fn chunks_copy_entries_as_they_are_taken_and_pin_values_outside_nodes() {
+        let mut t = BeTree::create(MemStorage::new(), 4096).unwrap();
+        for i in 0..40u32 {
+            t.put(&key(i), &big(1, 1100 + i as usize * 300)).unwrap();
+        }
+        for i in 100..400u32 {
+            t.put(&key(i), &[7; 20]).unwrap();
+        }
+        t.commit().unwrap();
+
+        // Inline values need no pin, and a chunk yields what it was built
+        // with, however the tree changes after.
+        let (i, mut small) = (100..110u32)
+            .map(|i| {
+                (
+                    i,
+                    t.range_chunk(Bound::Included(&key(i)), Bound::Unbounded)
+                        .unwrap(),
+                )
+            })
+            .find(|(_, c)| c.len() >= 2)
+            .expect("a leaf with two entries left");
+        assert_eq!(t.open_snapshots(), 0, "inline values pin nothing");
+        assert_eq!(small.peek_key(), Some(&key(i)[..]));
+        small.skip_entry();
+        assert_eq!(small.next().unwrap().unwrap(), (key(i + 1), vec![7; 20]));
+
+        // Values outside their nodes pin the tree's pages until the chunk
+        // is dropped: freeing and reusing them leaves the chunk's intact.
+        let mut chunk = t.range_chunk(Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert_eq!(t.open_snapshots(), 1);
+        let want: Vec<_> = t
+            .iter(Bound::Unbounded, Bound::Unbounded)
+            .take(chunk.len())
+            .collect::<Result<_>>()
+            .unwrap();
+        assert!(want.len() >= 2 && want[1].1.len() > 1000, "big values");
+        assert_eq!(chunk.next().unwrap().unwrap(), want[0]);
+        // Deletes free the values' pages once they are flushed to the
+        // leaves, which writes to the same keys' neighborhood force.
+        for i in 0..40u32 {
+            t.delete(&key(i)).unwrap();
+        }
+        for n in 0..4000u32 {
+            let mut k = key(n % 40);
+            k.extend_from_slice(format!("-{n}").as_bytes());
+            t.put(&k, &[9; 40]).unwrap();
+        }
+        t.commit().unwrap();
+        for round in 2..6u8 {
+            for i in 0..40u32 {
+                let k = 1000 + round as u32 * 100 + i;
+                t.put(&key(k), &big(round, 1100 + i as usize * 300))
+                    .unwrap();
+            }
+            t.commit().unwrap();
+        }
+        let rest: Vec<_> = chunk.by_ref().collect::<Result<_>>().unwrap();
+        assert_eq!(rest, want[1..]);
+        drop((chunk, small));
+        assert_eq!(t.open_snapshots(), 0);
+        t.commit().unwrap();
+        assert_no_leaks(&t);
+    }
+
+    #[test]
     fn values_under_a_page_share_pages() {
         let mut t = BeTree::create(MemStorage::new(), 4096).unwrap();
         let mut data = 0;
@@ -3094,18 +3371,19 @@ mod tests {
         let mut keys = Vec::new();
         let mut chunks = 0;
         loop {
-            let chunk = t.range_chunk(as_slice(&start), Bound::Unbounded).unwrap();
+            let mut chunk = t.range_chunk(as_slice(&start), Bound::Unbounded).unwrap();
             assert!(
-                !chunk.entries.is_empty() || chunk.rest.is_none(),
+                !chunk.is_empty() || chunk.rest.is_none(),
                 "empty chunks are skipped"
             );
             assert!(
-                chunk.entries.len() * 24 < 2 * MIN_PAGE_SIZE as usize,
+                chunk.len() * 24 < 2 * MIN_PAGE_SIZE as usize,
                 "about one leaf"
             );
-            keys.extend(chunk.entries.into_iter().map(|(k, _)| k));
+            let rest = chunk.rest.take();
+            keys.extend(chunk.map(|e| e.unwrap().0));
             chunks += 1;
-            match chunk.rest {
+            match rest {
                 Some(rest) => start = Bound::Included(rest),
                 None => break,
             }
@@ -3166,18 +3444,19 @@ mod tests {
         let mut keys = Vec::new();
         let mut chunks = 0;
         loop {
-            let chunk = t.range_chunk_rev(Bound::Unbounded, as_slice(&end)).unwrap();
+            let mut chunk = t.range_chunk_rev(Bound::Unbounded, as_slice(&end)).unwrap();
             assert!(
-                !chunk.entries.is_empty() || chunk.rest.is_none(),
+                !chunk.is_empty() || chunk.rest.is_none(),
                 "empty chunks are skipped"
             );
             assert!(
-                chunk.entries.len() * 24 < 2 * MIN_PAGE_SIZE as usize,
+                chunk.len() * 24 < 2 * MIN_PAGE_SIZE as usize,
                 "about one leaf"
             );
-            keys.extend(chunk.entries.into_iter().map(|(k, _)| k));
+            let rest = chunk.rest.take();
+            keys.extend(chunk.map(|e| e.unwrap().0));
             chunks += 1;
-            match chunk.rest {
+            match rest {
                 Some(rest) => end = Bound::Excluded(rest),
                 None => break,
             }

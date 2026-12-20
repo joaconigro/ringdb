@@ -14,7 +14,7 @@ a final step: the design's risks call for crash and fuzz testing from day one.
 - [x] Value types Timestamp, Date (`src/time.rs`), Decimal (`src/decimal.rs`)
       and Point (`src/geo.rs`)
 
-## M1: Storage core (in progress)
+## M1: Storage core (done)
 
 - [x] Pluggable storage backends: file and memory (`src/storage/vfs.rs`).
       The WebAssembly build and fault injection both need this.
@@ -96,10 +96,13 @@ a final step: the design's risks call for crash and fuzz testing from day one.
       as both, and its point reads are the fastest of the three. Scans are
       4 times slower than redb's, and building the tree at checkpoints
       costs more than SQLite's inserts.
-- [ ] Scans copy less: a range chunk copies every entry of its leaf in
-      range, and up to 256 overlay entries, however few the iterator takes,
-      and the iterator copies them again. Scanning
-      100 recent keys still in the overlay takes 62 µs.
+- [x] Scans copy less: a tree chunk holds its root-to-leaf path and a list
+      of the items it yields, and copies an entry out only when the
+      iterator takes it (values outside their nodes included, under an
+      epoch pin). One descent per chunk instead of two. Overlay slices
+      start at 16 keys and double up to 256. Scans of 100 keys: 11.8 →
+      10.3 µs cached, 16.4 → 13.7 µs cold, and 56 → 21 µs for recent keys
+      still in the overlay (`scan_100_of_100k_recent`).
 
 ## M2: Path model
 

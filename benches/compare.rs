@@ -345,17 +345,20 @@ fn commits<E: Engine>(c: &mut Criterion, durable: bool) {
     g.finish();
 }
 
-fn preloaded<E: Engine>(cache_bytes: usize) -> (TempDir, E) {
+/// `PRELOAD` keys in ten transactions. With `settle`, read from the trees,
+/// not from RingDB's version overlay or SQLite's WAL. (Ten large
+/// transactions are far fewer than RingDB folds into the tree at once, so
+/// without it every key is still in RingDB's overlay.)
+fn preloaded<E: Engine>(cache_bytes: usize, settle: bool) -> (TempDir, E) {
     let dir = TempDir::new();
     let db = E::open_with(&dir.0, false, cache_bytes);
     let pairs: Vec<_> = (0..PRELOAD).map(|i| (key(i), value(i))).collect();
     for chunk in pairs.chunks(10_000) {
         db.put_all(chunk);
     }
-    // Read from the trees, not from RingDB's version overlay or SQLite's
-    // WAL. (Ten large transactions are far fewer than RingDB folds into the
-    // tree at once, so without this every key would still be in memory.)
-    db.settle();
+    if settle {
+        db.settle();
+    }
     (dir, db)
 }
 
@@ -367,7 +370,7 @@ fn reads<E: Engine>(c: &mut Criterion, cold: bool) {
     } else {
         (CACHE_BYTES, "")
     };
-    let (_dir, db) = preloaded::<E>(cache);
+    let (_dir, db) = preloaded::<E>(cache, true);
     let mut g = c.benchmark_group(format!("get_random_of_100k{suffix}"));
     g.throughput(Throughput::Elements(1));
     let mut i = 0u64;
@@ -382,6 +385,22 @@ fn reads<E: Engine>(c: &mut Criterion, cold: bool) {
 
     let mut g = c.benchmark_group(format!("scan_100_of_100k{suffix}"));
     g.throughput(Throughput::Elements(100));
+    g.bench_function(E::NAME, |b| {
+        b.iter(|| {
+            i += 1;
+            black_box(db.scan(&key(mix(i) % (PRELOAD - 100)), 100))
+        })
+    });
+    g.finish();
+}
+
+/// Scans of 100 keys from random ones, before the preloaded keys settle:
+/// RingDB reads them from its version overlay, SQLite from its WAL.
+fn recent_scans<E: Engine>(c: &mut Criterion) {
+    let (_dir, db) = preloaded::<E>(CACHE_BYTES, false);
+    let mut g = c.benchmark_group("scan_100_of_100k_recent");
+    g.throughput(Throughput::Elements(100));
+    let mut i = 0u64;
     g.bench_function(E::NAME, |b| {
         b.iter(|| {
             i += 1;
@@ -428,6 +447,7 @@ fn all<E: Engine>(c: &mut Criterion) {
     commits::<E>(c, true);
     reads::<E>(c, false);
     reads::<E>(c, true);
+    recent_scans::<E>(c);
     large_values::<E>(c);
 }
 

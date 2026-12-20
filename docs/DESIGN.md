@@ -243,7 +243,8 @@ own has no snapshot to look its target up in.
   - The log format is version 2. Version 1 logs are still read, and the
     reset after recovery upgrades them.
 - **Range reads stream** in chunks: one leaf's key range at a time from the
-  tree, merged with at most 256 keys from the version overlay. A chunk
+  tree, merged with at most 256 keys from the version overlay (fewer for
+  the first chunks). A chunk
   takes the locks briefly and the next one seeks from where it ended, so an
   open iterator never blocks commits, folds or checkpoints, and still sees
   exactly its snapshot. Reverse iteration mirrors it: each chunk ends at
@@ -252,6 +253,19 @@ own has no snapshot to look its target up in.
   one root-to-leaf path, which "latest N" queries and descending indexes
   rely on. An iterator that would resume from the bound it just read from
   fails with `Corrupt` instead of repeating a chunk forever.
+  - **A chunk copies only what the iterator takes.** A tree chunk is the
+    nodes on one root-to-leaf path (shared, immutable pages) and a list of
+    which leaf entries and buffered puts it yields, computed by merging
+    each level's items in range without copying them. An entry's key and
+    value are copied out once, when it is taken. Values outside their
+    nodes are read when taken too, so a chunk that holds any pins its
+    tree's epoch, like a snapshot, until it is dropped. A blob that a
+    checkpoint moves meanwhile is looked up again at the iterator's
+    snapshot.
+  - Overlay keys can't be read in place (they sit behind the overlay's
+    lock), so a chunk copies its slice of them. The first chunk takes 16
+    keys and each later one twice as many, up to 256: a short scan copies
+    little, a long one takes few chunks.
 - **Read path:** pages are read through a pluggable storage layer
   (`src/storage/vfs.rs`) into a cache with CLOCK eviction
   (`src/storage/cache.rs`). Cached nodes are their pages, read in place:

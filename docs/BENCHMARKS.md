@@ -31,7 +31,8 @@ cargo bench --bench compare -- scan    # groups whose name has "scan"
 ## Results
 
 Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
-1.100, release build. Medians, from the run on 2026-12-19:
+1.100, release build. Medians, from the run on 2026-12-19, except the scan
+rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
 
 | Workload | RingDB | SQLite | redb |
 |---|---|---|---|
@@ -41,8 +42,9 @@ Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
 | Commit 1 put, durable | 3.0 ms (332/s) | 2.8 ms (360/s) | 2.9 ms (339/s) |
 | Get a random key of 100,000 | **0.63 µs** | 1.63 µs | 0.89 µs |
 | Same, 256 KiB cache | **1.67 µs** | 2.48 µs | 3.61 µs |
-| Scan 100 keys from a random one | 13.5 µs | 16.5 µs | **3.4 µs** |
-| Same, 256 KiB cache | 18.9 µs | 18.7 µs | **11.8 µs** |
+| Scan 100 keys from a random one | 10.3 µs | 15.7 µs | **3.3 µs** |
+| Same, 256 KiB cache | 13.7 µs | 18.5 µs | **11.7 µs** |
+| Same, recent keys (before the checkpoint) | 20.6 µs | 15.8 µs | **3.3 µs** |
 | Put a 1 MiB value, no sync | 4.6 ms (217 MiB/s) | 1.05 ms (957 MiB/s) | **0.60 ms** (1.6 GiB/s) |
 | Get a 1 MiB value | 208 µs (4.7 GiB/s) | 992 µs (1.0 GiB/s) | **99 µs** (9.9 GiB/s) |
 
@@ -64,17 +66,21 @@ Apple M2 (8 cores, 16 GB), APFS on the internal SSD, macOS 27.2, Rust
   path and copies out only the value. Reading nodes in place instead of
   decoding every page into keys and values halved cold point reads
   (3.4 → 1.7 µs) and made hot ones 15% faster.
-- **Scans are 4 times slower than redb's** when cached (13.5 µs against
-  3.4 µs), and on par with SQLite. Reading in place cut them by 20% hot
-  and 36% cold (16.9 → 13.5 µs, 29.4 → 18.9 µs). What remains is the
-  chunk itself: a range chunk copies the leaf's entries in range into a
-  vector and merges in the overlay, and the iterator copies them again;
-  redb's iterator returns entries straight from its pages, and this
-  benchmark doesn't copy them. Copying less per chunk is a roadmap item.
-- **Scans of recent commits are slower still.** Before the checkpoint, the
-  100,000 keys of ten large transactions are all in the overlay (a fold
-  needs 256 transactions), and each chunk copies up to 256 overlay entries
-  however few the iterator then takes: 62 µs per 100 keys.
+- **Scans are 3 times slower than redb's** when cached (10.3 µs against
+  3.3 µs), and faster than SQLite's. Reading in place cut them by 20% hot
+  and 36% cold (16.9 → 13.5 µs, 29.4 → 18.9 µs), and lazy chunks by
+  another 13 to 17% (11.8 → 10.3 µs, 16.4 → 13.7 µs, measured the same
+  day): a chunk now holds its leaf's path and copies an entry only when
+  the iterator takes it, and finds its leaf in one descent instead of
+  two. What remains is mostly the API: RingDB's iterator returns owned
+  keys and values, two allocations per entry, while redb's returns
+  entries straight from its pages, and this benchmark doesn't copy them.
+- **Scans of recent commits cost about twice as much.** Before the
+  checkpoint, the 100,000 keys of ten large transactions are all in the
+  overlay (a fold needs 256 transactions). Overlay entries sit behind its
+  lock, so each chunk copies its slice of them, however few the iterator
+  takes. Slices used to be 256 keys: 56 µs per 100 keys. They now start
+  at 16 and double, so 100 keys copy 112 overlay entries: 20.6 µs.
 - **Large values pay for checkpoints.** Every 4 MiB of log
   (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
   values into pages and syncs. Without checkpoints, 1 MiB puts run at

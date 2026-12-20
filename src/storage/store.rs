@@ -107,7 +107,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::storage::betree::{BeTree, DEFAULT_CACHE_PAGES, TreeSnapshot, ValueCursor, as_slice};
+use crate::storage::betree::{
+    BeTree, Chunk, DEFAULT_CACHE_PAGES, TreeSnapshot, ValueCursor, as_slice,
+};
 use crate::storage::blob::{Data, READ_CHUNK};
 use crate::storage::format::DEFAULT_PAGE_SIZE;
 use crate::storage::log::{Change, Log};
@@ -380,27 +382,20 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         Ok(source.map(|source| ValueReader::new(self, key, Some(snapshot), source)))
     }
 
-    /// The first part of a range at `snapshot`, and where the rest starts.
-    /// Takes each lock briefly, overlay first, like `get_at`, so iterators
-    /// hold no lock between chunks.
+    /// The first part of a range at `snapshot`, with at most `limit`
+    /// overlay keys, and where the rest starts. Takes each lock briefly,
+    /// overlay first, like `get_at`, so iterators hold no lock between
+    /// chunks. Copies nothing from the tree: the iterator copies the
+    /// entries it takes.
     fn chunk_at(
         &self,
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         snapshot: u64,
-    ) -> Result<StoreChunk> {
-        retry_stale(|| self.try_chunk_at(start, end, snapshot))
-    }
-
-    fn try_chunk_at(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-    ) -> Result<StoreChunk> {
+        limit: usize,
+    ) -> Result<StoreChunk<D>> {
         self.check_poisoned()?;
-        let (mut overlay, truncated) =
-            read(&self.versions).range(start, end, snapshot, OVERLAY_CHUNK);
+        let (mut overlay, truncated) = read(&self.versions).range(start, end, snapshot, limit);
         // A cut-short overlay slice only covers keys up to its last one.
         let overlay_end = if truncated {
             overlay.last().map(|(k, _)| k.clone())
@@ -411,9 +406,9 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             Some(k) => Bound::Included(k.as_slice()),
             None => end,
         };
-        let chunk = self.view().range_chunk(start, tree_end)?;
+        let mut chunk = self.view().range_chunk(start, tree_end)?;
         // The chunk covers keys up to whichever part ends first.
-        let rest = match (chunk.rest, overlay_end) {
+        let rest = match (chunk.rest.take(), overlay_end) {
             (Some(hi), _) => {
                 overlay.retain(|(k, _)| *k < hi);
                 Some(Bound::Included(hi))
@@ -421,7 +416,7 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             (None, Some(last)) => Some(Bound::Excluded(last)),
             (None, None) => None,
         };
-        Ok((merge(chunk.entries, read_all(overlay)?, false), rest))
+        Ok((chunk, overlay, rest))
     }
 
     /// The mirror of [`Store::chunk_at`]: the last part of the range, in
@@ -431,19 +426,10 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
         snapshot: u64,
-    ) -> Result<StoreChunk> {
-        retry_stale(|| self.try_chunk_at_rev(start, end, snapshot))
-    }
-
-    fn try_chunk_at_rev(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-    ) -> Result<StoreChunk> {
+        limit: usize,
+    ) -> Result<StoreChunk<D>> {
         self.check_poisoned()?;
-        let (mut overlay, truncated) =
-            read(&self.versions).range_rev(start, end, snapshot, OVERLAY_CHUNK);
+        let (mut overlay, truncated) = read(&self.versions).range_rev(start, end, snapshot, limit);
         // A cut-short overlay slice only covers keys down to its last one.
         let overlay_start = if truncated {
             overlay.last().map(|(k, _)| k.clone())
@@ -454,9 +440,9 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             Some(k) => Bound::Included(k.as_slice()),
             None => start,
         };
-        let chunk = self.view().range_chunk_rev(tree_start, end)?;
+        let mut chunk = self.view().range_chunk_rev(tree_start, end)?;
         // The chunk covers keys down to whichever part ends first.
-        let rest = match (chunk.rest, overlay_start) {
+        let rest = match (chunk.rest.take(), overlay_start) {
             (Some(lo), _) => {
                 overlay.retain(|(k, _)| *k >= lo);
                 Some(Bound::Excluded(lo))
@@ -464,7 +450,7 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             (None, Some(last)) => Some(Bound::Excluded(last)),
             (None, None) => None,
         };
-        Ok((merge(chunk.entries, read_all(overlay)?, true), rest))
+        Ok((chunk, overlay, rest))
     }
 
     fn iter_at<'a>(
@@ -491,7 +477,9 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         Iter {
             store: self,
             snapshot,
-            base: Vec::new().into_iter().peekable(),
+            tree: Chunk::empty(),
+            overlay: Vec::new().into_iter().peekable(),
+            overlay_limit: FIRST_OVERLAY_CHUNK,
             next: (!empty).then(|| moving.map(<[u8]>::to_vec)),
             fixed: fixed.map(<[u8]>::to_vec),
             rev,
@@ -761,16 +749,9 @@ fn retry_stale<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
     }
 }
 
-/// Reads the values of overlay entries into memory.
-fn read_all(entries: Vec<(Key, Option<Data>)>) -> Result<Vec<(Key, Option<Val>)>> {
-    entries
-        .into_iter()
-        .map(|(k, v)| Ok((k, v.map(Data::into_vec).transpose()?)))
-        .collect()
-}
-
-/// Entries of one range chunk, and where the rest of the range starts.
-type StoreChunk = (Vec<(Key, Val)>, Option<Bound<Key>>);
+/// One range chunk: the tree's part, the overlay's (`None` deletes), and
+/// where the rest of the range starts.
+type StoreChunk<D> = (Chunk<D>, Vec<(Key, Option<Data>)>, Option<Bound<Key>>);
 
 /// Syncs the log in the background for [`Durability::Batched`]. A commit
 /// marks a sync due one interval later, unless one is due already, and the
@@ -881,8 +862,12 @@ pub const FOLD_BATCH: usize = 256;
 const REPLAY_BATCH: usize = 4096;
 
 /// Overlay keys per range chunk, so an iterator never copies a large
-/// overlay at once.
+/// overlay at once. Each chunk copies the overlay's keys and values in its
+/// range, however few of them the iterator takes, so the first chunk takes
+/// [`FIRST_OVERLAY_CHUNK`] keys and each one after twice as many, up to
+/// this: a short scan copies little, and a long one takes few chunks.
 const OVERLAY_CHUNK: usize = 256;
+const FIRST_OVERLAY_CHUNK: usize = 16;
 
 static NO_WRITES: BTreeMap<Key, Option<Data>> = BTreeMap::new();
 
@@ -894,8 +879,12 @@ static NO_WRITES: BTreeMap<Key, Option<Data>> = BTreeMap::new();
 pub struct Iter<'a, D: Storage, L: Storage + 'static> {
     store: &'a Store<D, L>,
     snapshot: u64,
-    /// The current chunk.
-    base: std::iter::Peekable<std::vec::IntoIter<(Key, Val)>>,
+    /// The current chunk: the tree's part, copied out as it is taken, and
+    /// the overlay's, which overrides it.
+    tree: Chunk<D>,
+    overlay: std::iter::Peekable<std::vec::IntoIter<(Key, Option<Data>)>>,
+    /// Overlay keys the next chunk may take.
+    overlay_limit: usize,
     /// The bound the next chunk moves from: the start going forward, the end
     /// in reverse. `None` once the range is exhausted.
     next: Option<Bound<Key>>,
@@ -909,75 +898,110 @@ pub struct Iter<'a, D: Storage, L: Storage + 'static> {
 
 type OwnWrites<'a> = Box<dyn Iterator<Item = (&'a Key, &'a Option<Data>)> + 'a>;
 
+impl<D: Storage, L: Storage + 'static> Iter<'_, D, L> {
+    /// Reads the next chunk, if the current one is used up and the range
+    /// goes on.
+    fn refill(&mut self) -> Result<()> {
+        if !self.tree.is_empty() || self.overlay.peek().is_some() {
+            return Ok(());
+        }
+        let Some(from) = self.next.take() else {
+            return Ok(());
+        };
+        let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
+        let limit = self.overlay_limit;
+        self.overlay_limit = (limit * 2).min(OVERLAY_CHUNK);
+        let (tree, overlay, rest) = if self.rev {
+            self.store
+                .chunk_at_rev(fixed, moving, self.snapshot, limit)?
+        } else {
+            self.store.chunk_at(moving, fixed, self.snapshot, limit)?
+        };
+        crate::storage::betree::no_stall(&rest, &from)?;
+        self.tree = tree;
+        self.overlay = overlay.into_iter().peekable();
+        self.next = rest;
+        Ok(())
+    }
+
+    /// The value of `key` at the snapshot, read again after a checkpoint
+    /// moved the blob that held it.
+    fn reread(&self, key: &[u8]) -> Result<Vec<u8>> {
+        self.store
+            .get_at(key, self.snapshot)?
+            .ok_or_else(|| Error::Corrupt("a value changed within its snapshot".into()))
+    }
+
+    fn fail(&mut self, e: Error) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+        self.tree = Chunk::empty();
+        self.overlay = Vec::new().into_iter().peekable();
+        self.next = None;
+        self.own = (Box::new(std::iter::empty()) as OwnWrites<'_>).peekable();
+        Some(Err(e))
+    }
+}
+
 impl<D: Storage, L: Storage + 'static> Iterator for Iter<'_, D, L> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        use std::cmp::Ordering::{Equal, Greater, Less};
         loop {
-            if self.base.peek().is_none()
-                && let Some(from) = self.next.take()
-            {
-                let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
-                let chunk = if self.rev {
-                    self.store.chunk_at_rev(fixed, moving, self.snapshot)
-                } else {
-                    self.store.chunk_at(moving, fixed, self.snapshot)
-                };
-                let chunk = chunk.and_then(|(entries, rest)| {
-                    crate::storage::betree::no_stall(&rest, &from)?;
-                    Ok((entries, rest))
-                });
-                match chunk {
-                    Ok((entries, rest)) => {
-                        self.base = entries.into_iter().peekable();
-                        self.next = rest;
-                        continue;
-                    }
-                    Err(e) => {
-                        self.own = (Box::new(std::iter::empty()) as OwnWrites<'_>).peekable();
-                        return Some(Err(e));
-                    }
-                }
+            if let Err(e) = self.refill() {
+                return self.fail(e);
             }
-            // The base is empty here only once the range is exhausted.
-            let order = match (self.base.peek(), self.own.peek()) {
-                (None, None) => return None,
-                (Some(_), None) => Less,
-                (None, Some(_)) => Greater,
-                (Some((b, _)), Some((o, _))) if self.rev => (*o).cmp(b),
-                (Some((b, _)), Some((o, _))) => b.cmp(*o),
+            // The next key of the three sources, which are all in the
+            // iterator's order. The tree and overlay parts are empty here
+            // only once the range is exhausted.
+            let (in_tree, in_overlay, in_own) = {
+                let tree = self.tree.peek_key();
+                let overlay = self.overlay.peek().map(|(k, _)| k.as_slice());
+                let own = self.own.peek().map(|(k, _)| k.as_slice());
+                let rev = self.rev;
+                let next = [tree, overlay, own]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| if (b < a) != rev && a != b { b } else { a })?;
+                (tree == Some(next), overlay == Some(next), own == Some(next))
             };
-            match order {
-                Less => return self.base.next().map(Ok),
-                Equal => {
-                    self.base.next(); // the transaction's own change wins
+            // The transaction's own change wins, then the overlay's.
+            if in_own {
+                if in_tree {
+                    self.tree.skip_entry();
                 }
-                Greater => {}
+                if in_overlay {
+                    self.overlay.next();
+                }
+                if let Some((k, Some(v))) = self.own.next() {
+                    return Some(v.to_vec().map(|v| (k.clone(), v)));
+                } // an own delete hides the key
+            } else if in_overlay {
+                if in_tree {
+                    self.tree.skip_entry();
+                }
+                let Some((k, Some(v))) = self.overlay.next() else {
+                    continue; // a delete hides the key
+                };
+                return match v.into_vec() {
+                    Ok(v) => Some(Ok((k, v))),
+                    Err(Error::Stale) => match self.reread(&k) {
+                        Ok(v) => Some(Ok((k, v))),
+                        Err(e) => self.fail(e),
+                    },
+                    Err(e) => self.fail(e),
+                };
+            } else {
+                let (k, v) = self.tree.next_entry().expect("peeked");
+                return match v {
+                    Ok(v) => Some(Ok((k, v))),
+                    Err(Error::Stale) => match self.reread(&k) {
+                        Ok(v) => Some(Ok((k, v))),
+                        Err(e) => self.fail(e),
+                    },
+                    Err(e) => self.fail(e),
+                };
             }
-            if let Some((k, Some(v))) = self.own.next() {
-                return Some(v.to_vec().map(|v| (k.clone(), v)));
-            } // an own delete hides the key
         }
     }
-}
-
-/// Applies sorted overlay entries (`None` deletes) over sorted base entries.
-/// Both are in ascending order, or both descending if `desc`.
-fn merge(base: Vec<(Key, Val)>, overlay: Vec<(Key, Option<Val>)>, desc: bool) -> Vec<(Key, Val)> {
-    let mut out = Vec::with_capacity(base.len() + overlay.len());
-    let mut base = base.into_iter().peekable();
-    for (key, value) in overlay {
-        while let Some(entry) = base.next_if(|(k, _)| if desc { *k > key } else { *k < key }) {
-            out.push(entry);
-        }
-        base.next_if(|(k, _)| *k == key);
-        if let Some(v) = value {
-            out.push((key, v));
-        }
-    }
-    out.extend(base);
-    out
 }
 
 /// A read snapshot. It sees the same data however long it stays open, and
@@ -1743,6 +1767,68 @@ mod tests {
             .range(Bound::Included(b"k"), Bound::Included(b"k"))
             .unwrap();
         assert_eq!(all, vec![(b"k".to_vec(), pattern(150_000, 4))]);
+    }
+
+    #[test]
+    fn iterators_survive_a_checkpoint_that_moves_their_values() {
+        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let value = |i: u32| pattern(1000 + i as usize, i as u8);
+        // Blobs folded into the tree, which holds them in the log until a
+        // checkpoint, and newer blobs in the overlay.
+        for i in 0..8 {
+            put(&s, &k(i), &value(i));
+        }
+        for i in 0..FOLD_BATCH as u32 {
+            put(&s, format!("pad/{i}").as_bytes(), b"x");
+        }
+        for i in 8..16 {
+            put(&s, &k(i), &value(i));
+        }
+        assert!(s.unfolded_txns() >= 8);
+        for rev in [false, true] {
+            let r = s.read().unwrap();
+            let range = (Bound::Included(&b"key/"[..]), Bound::Excluded(&b"key0"[..]));
+            let mut it = if rev {
+                r.iter_rev(range.0, range.1)
+            } else {
+                r.iter(range.0, range.1)
+            };
+            let mut got = vec![it.next().unwrap().unwrap()];
+            // The snapshot is of the last commit, so it does not hold back
+            // the checkpoint, which copies the values to pages and resets
+            // the log: the iterator's chunk still refers to the log.
+            assert!(s.checkpoint().unwrap());
+            assert_eq!(s.log.records_len(), 0);
+            got.extend(it.map(Result::unwrap));
+            let mut want: Vec<_> = (0..16).map(|i| (k(i), value(i))).collect();
+            if rev {
+                want.reverse();
+            }
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn short_scans_copy_a_small_part_of_a_large_overlay() {
+        let s = new_store();
+        let mut tx = s.write().unwrap();
+        for i in 0..5000 {
+            tx.put(&k(i), b"v").unwrap();
+        }
+        tx.commit().unwrap();
+        let r = s.read().unwrap();
+        // The first chunk takes a few overlay keys, the next ones more.
+        let mut it = r.iter(Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(it.next().unwrap().unwrap().0, k(0));
+        assert_eq!(it.overlay.len(), FIRST_OVERLAY_CHUNK - 1);
+        let mut it = it.skip(FIRST_OVERLAY_CHUNK - 1);
+        assert_eq!(it.next().unwrap().unwrap().0, k(FIRST_OVERLAY_CHUNK as u32));
+        let got: Vec<_> = r
+            .iter_rev(Bound::Unbounded, Bound::Excluded(&k(4000)))
+            .take(1000)
+            .map(|e| e.unwrap().0)
+            .collect();
+        assert_eq!(got, (3000..4000).rev().map(k).collect::<Vec<_>>());
     }
 
     #[test]
