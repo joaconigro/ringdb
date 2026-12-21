@@ -757,6 +757,11 @@ impl<S: Storage> Log<S> {
         self.lock().appended
     }
 
+    /// The transaction the log's records continue from.
+    pub fn base_txn(&self) -> u64 {
+        self.lock().header.base_txn
+    }
+
     /// The last transaction known to be durable in the log.
     pub fn durable_txn(&self) -> u64 {
         self.lock().durable
@@ -831,11 +836,9 @@ impl<S: Storage + 'static> Log<S> {
                 "log file belongs to another database".into(),
             ));
         }
-        if header.base_txn > checkpoint_txn {
-            return Err(Error::Corrupt(
-                "log starts after the tree's checkpoint: commits are missing".into(),
-            ));
-        }
+        // A log may start after the checkpoint: the second segment of a
+        // checkpoint in progress (see `crate::storage::segments`), which
+        // checks that the two together continue the tree.
 
         let shared = Log::share(storage, &header);
         let storage = &shared.storage;
@@ -1239,10 +1242,8 @@ mod tests {
             matches!(open(8, 5, false), Err(Error::Corrupt(_))),
             "another database"
         );
-        assert!(
-            matches!(open(7, 4, false), Err(Error::Corrupt(_))),
-            "log ahead of the tree"
-        );
+        // A log that starts after the tree is one segment of two: see
+        // `Segments::open`, which checks the pair.
         assert!(open(7, 5, false).is_ok());
 
         let mut damaged = bytes.clone();

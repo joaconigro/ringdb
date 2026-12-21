@@ -9,6 +9,11 @@
 //! one, nor after its reset. Under `NoSync` nothing syncs the log at all, so
 //! resets follow each other with no sync between them. The sweeps with
 //! explicit checkpoints add back-to-back ones, with no commit between them.
+//!
+//! The log is two segments, each in a file of its own on the same disk.
+//! Checkpoints run on the committing thread, so the sweeps are repeatable:
+//! the commit that fills the log cuts it, and the next commit, appended
+//! after the cut, finishes the checkpoint.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -31,6 +36,7 @@ fn options(durability: Durability, commit_syncs: CommitSyncs) -> Options {
         page_size: MIN_PAGE_SIZE,
         // Low, so the large values below are blob records in the log.
         blob_threshold: 150,
+        background_checkpoints: false,
         ..Options::default()
     }
 }
@@ -80,11 +86,52 @@ enum Checkpoints {
     BySize,
     /// Twice in a row after every fourth transaction.
     Explicit,
+    /// By size, and `Store::sync` after every third transaction, which can
+    /// fall between a cut and its checkpoint's finish.
+    BySizeWithSyncs,
 }
 
+/// The database file and the log's two segments, on one disk.
+struct Disk {
+    db: Arc<FaultyStorage>,
+    logs: [Arc<FaultyStorage>; 2],
+}
+
+impl Disk {
+    fn new(sector: usize) -> Disk {
+        let db = FaultyStorage::new().with_sector_size(sector);
+        let logs = [Arc::new(db.on_same_disk()), Arc::new(db.on_same_disk())];
+        Disk {
+            db: Arc::new(db),
+            logs,
+        }
+    }
+
+    fn from_images(db: Vec<u8>, [a, b]: [Vec<u8>; 2]) -> Disk {
+        let db = FaultyStorage::from_vec(db);
+        let logs = [
+            Arc::new(db.on_same_disk_with(a)),
+            Arc::new(db.on_same_disk_with(b)),
+        ];
+        Disk {
+            db: Arc::new(db),
+            logs,
+        }
+    }
+
+    fn open(&self, options: Options) -> ringdb::error::Result<S> {
+        Store::open(self.db.clone(), self.logs.clone(), options)
+    }
+
+    fn log_syncs(&self) -> u64 {
+        self.logs.iter().map(|log| log.syncs()).sum()
+    }
+}
+
+type S = Store<Arc<FaultyStorage>, Arc<FaultyStorage>>;
+
 fn workload(
-    db: &FaultyStorage,
-    log: &Arc<FaultyStorage>,
+    disk: &Disk,
     durability: Durability,
     syncs: CommitSyncs,
     checkpoints: Checkpoints,
@@ -95,7 +142,7 @@ fn workload(
         attempted: 0,
         durable: 0,
     };
-    let Ok(store) = Store::open(db, log.clone(), options(durability, syncs)) else {
+    let Ok(store) = disk.open(options(durability, syncs)) else {
         return run; // crashed while creating the database
     };
     for n in 1..=TXNS {
@@ -122,6 +169,13 @@ fn workload(
         }
         run.acked = n;
         run.durable = run.durable.max(store.durable_txn());
+        if checkpoints == Checkpoints::BySizeWithSyncs && n % 3 == 0 {
+            if store.sync().is_err() {
+                break;
+            }
+            assert_eq!(store.durable_txn(), n, "a sync makes every commit durable");
+            run.durable = n;
+        }
         if checkpoints == Checkpoints::Explicit && n % 4 == 0 {
             if store.checkpoint().is_err() || store.checkpoint().is_err() {
                 break;
@@ -132,18 +186,9 @@ fn workload(
     run
 }
 
-fn check_recovery(
-    db_image: Vec<u8>,
-    log_image: Vec<u8>,
-    run: &Run,
-    durability: Durability,
-    syncs: CommitSyncs,
-    what: &str,
-) {
-    let db = FaultyStorage::from_vec(db_image);
-    let log = Arc::new(db.on_same_disk_with(log_image));
+fn check_recovery(disk: Disk, run: &Run, durability: Durability, syncs: CommitSyncs, what: &str) {
     let opts = options(durability, syncs);
-    let store = match Store::open(&db, log.clone(), opts.clone()) {
+    let store = match disk.open(opts.clone()) {
         Ok(store) => store,
         // A crash while creating the database may leave no database at all.
         Err(_) if run.acked == 0 && run.durable == 0 => return,
@@ -191,7 +236,7 @@ fn check_recovery(
     assert_eq!(txn, k + 1, "{what}: numbering continues");
     store.sync().unwrap();
     drop(store);
-    let store = Store::open(&db, log, opts).unwrap();
+    let store = disk.open(opts).unwrap();
     assert_eq!(store.last_txn(), k + 1, "{what}");
     assert_eq!(
         store.get(b"after/recovery").unwrap(),
@@ -202,40 +247,41 @@ fn check_recovery(
 
 fn sweep(durability: Durability, syncs: CommitSyncs, checkpoints: Checkpoints) {
     let total_ops = {
-        let db = FaultyStorage::new();
-        let log = Arc::new(db.on_same_disk());
-        let run = workload(&db, &log, durability, syncs, checkpoints);
+        let disk = Disk::new(512);
+        let run = workload(&disk, durability, syncs, checkpoints);
         assert_eq!(run.acked, TXNS);
-        db.ops()
+        disk.db.ops()
     };
     // 16-byte sectors can tear a log header (its 48 bytes fit in one sector
     // of 64), which matters when resets follow each other unsynced.
     for sector in [512, 64, 16] {
         for k in 0..=total_ops {
-            let db = FaultyStorage::new().with_sector_size(sector);
-            let log = Arc::new(db.on_same_disk());
-            db.crash_after(k);
-            let run = workload(&db, &log, durability, syncs, checkpoints);
+            let disk = Disk::new(sector);
+            disk.db.crash_after(k);
+            let run = workload(&disk, durability, syncs, checkpoints);
+            use CrashMode::{KeepUnsynced as Keep, LoseUnsynced as Lose};
             let modes = [
-                (CrashMode::LoseUnsynced, CrashMode::LoseUnsynced),
-                (CrashMode::KeepUnsynced, CrashMode::KeepUnsynced),
-                (CrashMode::KeepUnsynced, CrashMode::LoseUnsynced),
-                (CrashMode::LoseUnsynced, CrashMode::KeepUnsynced),
+                (Lose, [Lose, Lose]),
+                (Keep, [Keep, Keep]),
+                (Keep, [Lose, Lose]),
+                (Lose, [Keep, Keep]),
+                // One segment's unsynced writes survive, the other's not.
+                (Keep, [Keep, Lose]),
+                (Keep, [Lose, Keep]),
             ]
             .into_iter()
-            .chain((0..6).map(|s| (CrashMode::Random(s), CrashMode::Random(s + 1000))));
-            for (db_mode, log_mode) in modes {
+            .chain((0..6).map(|s| {
+                let log = |n| CrashMode::Random(s + n);
+                (CrashMode::Random(s), [log(1000), log(2000)])
+            }));
+            for (db_mode, log_modes) in modes {
                 let what = format!(
-                    "{durability:?}, {syncs:?}, {checkpoints:?}, sector {sector}, crash after op {k}, db {db_mode:?}, log {log_mode:?}"
+                    "{durability:?}, {syncs:?}, {checkpoints:?}, sector {sector}, crash after op {k}, db {db_mode:?}, logs {log_modes:?}"
                 );
-                check_recovery(
-                    db.crash_image(db_mode),
-                    log.crash_image(log_mode),
-                    &run,
-                    durability,
-                    syncs,
-                    &what,
-                );
+                let [a, b] = log_modes;
+                let images = [disk.logs[0].crash_image(a), disk.logs[1].crash_image(b)];
+                let disk = Disk::from_images(disk.db.crash_image(db_mode), images);
+                check_recovery(disk, &run, durability, syncs, &what);
             }
         }
     }
@@ -262,12 +308,22 @@ fn no_sync_survives_back_to_back_checkpoints() {
 }
 
 #[test]
+fn no_sync_keeps_what_explicit_syncs_made_durable() {
+    sweep(
+        Durability::NoSync,
+        CommitSyncs::One,
+        Checkpoints::BySizeWithSyncs,
+    );
+}
+
+#[test]
 fn two_sync_commits_keep_every_acknowledged_commit() {
     sweep(Durability::Full, CommitSyncs::Two, Checkpoints::Explicit);
 }
 
 /// A checkpoint syncs the database file once (twice with two-sync commits:
 /// its pages, then its header) and the log never, whatever the durability.
+/// One with nothing new to write syncs nothing.
 #[test]
 fn checkpoints_sync_only_the_database_file() {
     let cases = [
@@ -277,19 +333,22 @@ fn checkpoints_sync_only_the_database_file() {
         (Durability::NoSync, CommitSyncs::Two, 2),
     ];
     for (durability, syncs, expected) in cases {
-        let db = FaultyStorage::new();
-        let log = Arc::new(db.on_same_disk());
-        let store = Store::open(&db, log.clone(), options(durability, syncs)).unwrap();
+        let disk = Disk::new(512);
+        let store = disk.open(options(durability, syncs)).unwrap();
         for round in 0..3 {
             let mut tx = store.write().unwrap();
             tx.put(format!("k{round}").as_bytes(), b"v").unwrap();
             tx.commit().unwrap();
-            for _ in 0..2 {
-                let (db_syncs, log_syncs) = (db.syncs(), log.syncs());
+            for (again, expected) in [(false, expected), (true, 0)] {
+                let (db_syncs, log_syncs) = (disk.db.syncs(), disk.log_syncs());
                 assert!(store.checkpoint().unwrap());
-                let what = format!("{durability:?}, {syncs:?}");
-                assert_eq!(db.syncs() - db_syncs, expected, "{what}: database syncs");
-                assert_eq!(log.syncs() - log_syncs, 0, "{what}: log syncs");
+                let what = format!("{durability:?}, {syncs:?}, round {round}, again {again}");
+                assert_eq!(
+                    disk.db.syncs() - db_syncs,
+                    expected,
+                    "{what}: database syncs"
+                );
+                assert_eq!(disk.log_syncs() - log_syncs, 0, "{what}: log syncs");
             }
         }
     }

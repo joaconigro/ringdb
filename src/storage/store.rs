@@ -5,14 +5,14 @@
 //!
 //! # Reads
 //!
-//! [`Store::read`] opens a snapshot of the latest visible transaction. It
+//! [`Store::read`](Core::read) opens a snapshot of the latest visible transaction. It
 //! sees exactly the transactions up to that point, however many commit
 //! while it is open. A read checks the version overlay first (see
 //! [`crate::storage::mvcc`]) and falls back to the tree.
 //!
 //! # Writes
 //!
-//! [`Store::write`] opens a transaction on a snapshot. Its changes are
+//! [`Store::write`](Core::write) opens a transaction on a snapshot. Its changes are
 //! buffered, and its reads see them. At commit:
 //!
 //! 1. Under the commit lock: if a key it wrote was written by a transaction
@@ -29,12 +29,33 @@
 //! # Checkpoints
 //!
 //! A checkpoint writes the tree's changed nodes to the database file in one
-//! copy-on-write commit, records the last included transaction in the
-//! header, and resets the log. It runs when the log reaches
-//! [`Options::checkpoint_bytes`], on [`Store::close`], and after recovery.
-//! The log can only be reset once every transaction is folded, so a
-//! snapshot held open for a long time postpones checkpoints and lets the log
-//! grow, as with SQLite's WAL.
+//! copy-on-write commit and records the last included transaction in the
+//! header. It runs when the log reaches [`Options::checkpoint_bytes`], on
+//! [`Store::checkpoint`](Core::checkpoint) and [`Store::close`], and after
+//! recovery.
+//!
+//! The log is two segments (see [`crate::storage::segments`]), so commits
+//! never wait for a checkpoint. A checkpoint runs in steps:
+//!
+//! 1. **Cut**, under the commit lock: the log's other segment becomes the
+//!    one commits append to, and the last committed transaction is the
+//!    checkpoint's cut. Folds stop at the cut from now on.
+//! 2. **Fold** every transaction up to the cut into the tree. That waits
+//!    for every snapshot older than the cut to close: a snapshot held open
+//!    for a long time postpones checkpoints and lets the log grow, as with
+//!    SQLite's WAL.
+//! 3. **Write** the tree to the database file, holding the tree lock.
+//!    Commits go on, into the overlay; their folds skip the tree meanwhile.
+//! 4. **Finish**: reset the segment before the cut.
+//!
+//! By default the steps run on a thread of the store's own, which commits
+//! wake once the log is full, and closing a snapshot wakes when a
+//! checkpoint waits for it. **Backpressure** keeps a slow disk from letting
+//! the log grow without bound: while a checkpoint writes, a commit waits
+//! once the log has grown to twice [`Options::checkpoint_bytes`] since the
+//! cut. With [`Options::background_checkpoints`] off, or where threads are
+//! unavailable, the commit that fills the log cuts it and the next commit
+//! does the rest.
 //!
 //! # Readers never wait
 //!
@@ -78,18 +99,19 @@
 //! whole values.
 //!
 //! A transaction that wrote a blob **pins** it until it commits or is
-//! dropped, and a checkpoint does not reset the log while a blob is pinned:
-//! an open transaction holding a large value postpones checkpoints, as an
-//! open snapshot does. A checkpoint that resets the log moves the blobs
-//! that readers may still hold; a read that finds its blob gone gets
-//! [`Error::Stale`] internally and looks the value up again, in the tree the
-//! checkpoint published before the reset.
+//! dropped, and a checkpoint does not cut the log while a blob is pinned in
+//! the segment it would retire: an open transaction holding a large value
+//! postpones checkpoints, as an open snapshot does. One already cut goes
+//! on. A checkpoint that resets a segment moves the blobs that readers may
+//! still hold; a read that finds its blob gone gets [`Error::Stale`]
+//! internally and looks the value up again, in the tree the checkpoint
+//! published before the reset.
 //!
 //! # Recovery
 //!
 //! [`Store::open`] opens the tree at its last checkpoint, replays the log
-//! records after it (in batches of several thousand changes), checkpoints
-//! them, and resets the log. A crash at any
+//! records after it from both segments (in batches of several thousand
+//! changes), checkpoints them, and resets the log. A crash at any
 //! point leaves a prefix of the committed transactions, never part of one:
 //! every acknowledged transaction under [`Durability::Full`], and every one
 //! up to the last sync under the other modes.
@@ -114,8 +136,9 @@ use crate::storage::betree::{
 };
 use crate::storage::blob::{Data, READ_CHUNK};
 use crate::storage::format::{CommitSyncs, DEFAULT_PAGE_SIZE};
-use crate::storage::log::{Change, Log};
+use crate::storage::log::Change;
 use crate::storage::mvcc::{Snapshots, Versions};
+use crate::storage::segments::Segments;
 use crate::storage::vfs::{FileStorage, Storage};
 
 type Key = Vec<u8>;
@@ -129,7 +152,7 @@ pub enum Durability {
     /// commits share syncs (group commit).
     Full,
     /// Sync the log in the background, at most this long after each commit,
-    /// and on [`Store::sync`], checkpoints, close and drop. Commits never
+    /// and on [`Store::sync`](Core::sync), checkpoints, close and drop. Commits never
     /// wait for a sync. A crash loses at most the commits of the last
     /// interval (plus one sync's duration), and never part of one.
     ///
@@ -160,6 +183,11 @@ pub struct Options {
     /// How checkpoints make themselves durable: one sync, checked against a
     /// manifest after a crash (the default), or two.
     pub commit_syncs: CommitSyncs,
+    /// Run checkpoints on a thread of the store's own, so commits never wait
+    /// for one (the default). Off, or where threads are unavailable, the
+    /// commit that fills the log starts a checkpoint and the next one
+    /// finishes it.
+    pub background_checkpoints: bool,
 }
 
 /// Values above this size are written to the log when they are put.
@@ -174,6 +202,7 @@ impl Default for Options {
             cache_pages: DEFAULT_CACHE_PAGES,
             blob_threshold: DEFAULT_BLOB_THRESHOLD,
             commit_syncs: CommitSyncs::default(),
+            background_checkpoints: true,
         }
     }
 }
@@ -183,8 +212,25 @@ impl Default for Options {
 // only ever take `versions` and `view`, each for a moment.
 
 /// An ordered key-value store with snapshot reads and atomic, durable,
-/// optimistic write transactions.
-pub struct Store<D: Storage, L: Storage + 'static> {
+/// optimistic write transactions. Its methods are those of [`Core`], the
+/// state it shares with its checkpoint thread.
+pub struct Store<D: Storage + 'static, L: Storage + 'static> {
+    core: Arc<Core<D, L>>,
+    /// Background checkpoints, when enabled and threads are available.
+    checkpointer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<D: Storage + 'static, L: Storage + 'static> std::ops::Deref for Store<D, L> {
+    type Target = Core<D, L>;
+
+    fn deref(&self) -> &Core<D, L> {
+        &self.core
+    }
+}
+
+/// The state of a [`Store`], shared with its checkpoint thread. Use it
+/// through a `Store`.
+pub struct Core<D: Storage + 'static, L: Storage + 'static> {
     /// The tree as of the fold point `folded`. Only writers lock it: folds
     /// and checkpoints.
     tree: Mutex<BeTree<D>>,
@@ -195,8 +241,8 @@ pub struct Store<D: Storage, L: Storage + 'static> {
     retired: Mutex<Vec<Arc<TreeSnapshot<D>>>>,
     /// The transaction the database file holds, as of the last checkpoint.
     checkpointed: AtomicU64,
-    /// Shared with the sync timer's thread.
-    log: Arc<Log<L>>,
+    /// The log's two segments. Shared with the sync timer's thread.
+    log: Arc<Segments<L>>,
     /// Background syncs for [`Durability::Batched`].
     timer: Option<SyncTimer>,
     /// Versions of the transactions after the fold point.
@@ -212,10 +258,34 @@ pub struct Store<D: Storage, L: Storage + 'static> {
     /// The tree holds every transaction up to this one, and no later one.
     folded: AtomicU64,
     last_sync: Mutex<Instant>,
+    /// Serializes checkpoints, which run in steps (see "Checkpoints").
+    checkpointing: Mutex<()>,
+    /// What the checkpoint thread is asked to do, and what it is doing.
+    ckpt: Mutex<CkptState>,
+    /// Signals changes of `ckpt`: requests to the thread, progress to
+    /// commits held back.
+    ckpt_changed: Condvar,
+    /// While a checkpoint is in progress, its cut: folds go no further, so
+    /// the tree it writes holds exactly the transactions up to it.
+    fold_cap: AtomicU64,
+    /// True while a checkpoint waits for older snapshots to close.
+    waiting_for_snapshots: AtomicBool,
+    /// True if a thread runs the checkpoints.
+    background: AtomicBool,
     options: Options,
     max_key_len: usize,
     max_value_len: usize,
     poisoned: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct CkptState {
+    /// A checkpoint is due, or one waiting for snapshots may go on.
+    requested: bool,
+    /// The store is closing: the thread exits.
+    stop: bool,
+    /// A checkpoint is writing the tree to the database file.
+    writing: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -231,24 +301,31 @@ fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 impl Store<FileStorage, FileStorage> {
-    /// Opens or creates the database at `path`, with its log at `path-log`.
+    /// Opens or creates the database at `path`, with its log segments at
+    /// `path-log` and `path-log2`.
     pub fn open_path(path: impl AsRef<std::path::Path>, options: Options) -> Result<Self> {
         let path = path.as_ref();
-        let mut log_path = path.as_os_str().to_owned();
-        log_path.push("-log");
+        let log_path = |suffix: &str| {
+            let mut log_path = path.as_os_str().to_owned();
+            log_path.push(suffix);
+            log_path
+        };
         Store::open(
             FileStorage::open(path)?,
-            FileStorage::open(log_path)?,
+            [
+                FileStorage::open(log_path("-log"))?,
+                FileStorage::open(log_path("-log2"))?,
+            ],
             options,
         )
     }
 }
 
-impl<D: Storage, L: Storage + 'static> Store<D, L> {
-    /// Opens the database in `db` with its log in `log`, recovering from a
-    /// crash if needed. An empty `db` creates a new database (and discards
-    /// whatever `log` holds).
-    pub fn open(db: D, log: L, options: Options) -> Result<Self> {
+impl<D: Storage + 'static, L: Storage + 'static> Store<D, L> {
+    /// Opens the database in `db` with its log in the two segments `logs`,
+    /// recovering from a crash if needed. An empty `db` creates a new
+    /// database (and discards whatever `logs` hold).
+    pub fn open(db: D, logs: [L; 2], options: Options) -> Result<Self> {
         let new_db = db.size()? == 0;
         let mut tree = if new_db {
             BeTree::create(db, options.page_size)?
@@ -260,12 +337,12 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         let header = *tree.pager().header();
 
         let (log, replay) = if new_db {
-            (Log::create(log, header.db_id, 0)?, Vec::new())
+            (Segments::create(logs, header.db_id, 0)?, Vec::new())
         } else {
             // A database that never checkpointed may have crashed while
             // creating its log; then a damaged log header is expected.
             let fresh_db = header.sequence == 0 && header.checkpoint_txn == 0;
-            Log::open(log, header.db_id, header.checkpoint_txn, fresh_db)?
+            Segments::open(logs, header.db_id, header.checkpoint_txn, fresh_db)?
         };
 
         let mut last_txn = header.checkpoint_txn;
@@ -288,7 +365,7 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             _ => None,
         };
 
-        Ok(Store {
+        let core = Arc::new(Core {
             max_key_len: tree.max_key_len(),
             max_value_len: tree.max_value_len(),
             view: RwLock::new(Arc::new(tree.snapshot())),
@@ -304,13 +381,90 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             visible: AtomicU64::new(last_txn),
             folded: AtomicU64::new(last_txn),
             last_sync: Mutex::new(Instant::now()),
+            checkpointing: Mutex::new(()),
+            ckpt: Mutex::default(),
+            ckpt_changed: Condvar::new(),
+            fold_cap: AtomicU64::new(u64::MAX),
+            waiting_for_snapshots: AtomicBool::new(false),
+            background: AtomicBool::new(false),
             options,
             poisoned: AtomicBool::new(false),
-        })
+        });
+        let checkpointer = if core.options.background_checkpoints {
+            Checkpointer::start(core.clone())
+        } else {
+            None
+        };
+        core.background
+            .store(checkpointer.is_some(), Ordering::Release);
+        Ok(Store { core, checkpointer })
+    }
+
+    /// Checkpoints and closes the store, leaving the log empty.
+    pub fn close(mut self) -> Result<()> {
+        self.stop_checkpointer();
+        // No snapshot can be open: they borrow the store.
+        let done = self.core.checkpoint()?;
+        debug_assert!(done);
+        Ok(())
+    }
+
+    /// Stops the checkpoint thread, once any checkpoint it is running is
+    /// done.
+    fn stop_checkpointer(&mut self) {
+        if let Some(thread) = self.checkpointer.take() {
+            lock(&self.core.ckpt).stop = true;
+            self.core.ckpt_changed.notify_all();
+            let _ = thread.join();
+            self.core.background.store(false, Ordering::Release);
+        }
     }
 }
 
-impl<D: Storage, L: Storage + 'static> Store<D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> Drop for Store<D, L> {
+    fn drop(&mut self) {
+        self.stop_checkpointer();
+    }
+}
+
+/// The checkpoint thread: runs checkpoints when commits ask for one, until
+/// the store closes or is poisoned.
+struct Checkpointer;
+
+impl Checkpointer {
+    /// Starts the thread, or returns `None` where threads are unavailable.
+    fn start<D: Storage + 'static, L: Storage + 'static>(
+        core: Arc<Core<D, L>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("ringdb-checkpoint".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let mut state = lock(&core.ckpt);
+                        while !state.requested && !state.stop {
+                            state = core
+                                .ckpt_changed
+                                .wait(state)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if state.stop {
+                            return;
+                        }
+                        state.requested = false;
+                    }
+                    if core.check_poisoned().is_err() {
+                        return;
+                    }
+                    // An error poisons the store; the next loop sees it.
+                    let _ = core.guard(|| core.checkpoint_step(true));
+                }
+            })
+            .ok()
+    }
+}
+
+impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
     fn check_poisoned(&self) -> Result<()> {
         // The log is poisoned on its own when a background sync fails.
         if self.poisoned.load(Ordering::Acquire) || self.log.is_poisoned() {
@@ -338,6 +492,11 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
 
     fn end(&self, snapshot: u64) {
         lock(&self.snapshots).unregister(snapshot);
+        // A checkpoint may have waited for this snapshot. (It sets the flag
+        // before it looks at the snapshots, so this cannot miss it.)
+        if self.waiting_for_snapshots.load(Ordering::Acquire) {
+            self.request_checkpoint();
+        }
     }
 
     /// Opens a read snapshot of the latest visible transaction.
@@ -504,18 +663,22 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             store: self,
             snapshot: Some(self.begin()),
             writes: BTreeMap::new(),
-            pins: 0,
+            pins: [0; 2],
         })
     }
 
     /// Commits `changes` made on `snapshot`, unregisters the snapshot, and
-    /// unpins the transaction's `pins` blobs.
-    fn commit(&self, snapshot: u64, changes: Vec<Change>, pins: usize) -> Result<u64> {
+    /// unpins the transaction's blobs: `pins[i]` in log segment `i`.
+    fn commit(&self, snapshot: u64, changes: Vec<Change>, pins: [usize; 2]) -> Result<u64> {
         // The snapshot stays registered through the conflict check: it keeps
         // the fold from removing versions the check must see. The blobs stay
         // pinned until the record that refers to them is appended.
-        struct Release<'a, D: Storage, L: Storage + 'static>(&'a Store<D, L>, u64, usize);
-        impl<D: Storage, L: Storage + 'static> Drop for Release<'_, D, L> {
+        struct Release<'a, D: Storage + 'static, L: Storage + 'static>(
+            &'a Core<D, L>,
+            u64,
+            [usize; 2],
+        );
+        impl<D: Storage + 'static, L: Storage + 'static> Drop for Release<'_, D, L> {
             fn drop(&mut self) {
                 self.0.end(self.1);
                 self.0.log.unpin(self.2);
@@ -523,6 +686,9 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         }
         let release = Release(self, snapshot, pins);
         self.check_poisoned()?;
+        if !changes.is_empty() {
+            self.wait_for_checkpoint()?;
+        }
 
         let txn = {
             let mut last_txn = lock(&self.commit);
@@ -586,10 +752,20 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
                 versions.txn_count() >= FOLD_BATCH || versions.change_count() >= FOLD_CHANGES
             };
             if full {
-                self.fold()?;
+                // A checkpoint writing the tree holds it: fold later.
+                self.fold(false)?;
             }
-            if self.log.records_len() >= self.options.checkpoint_bytes {
-                self.checkpoint_inner()?;
+            let log_full = self.log.records_len() >= self.options.checkpoint_bytes;
+            if self.background.load(Ordering::Acquire) {
+                if log_full {
+                    self.request_checkpoint();
+                }
+            } else if self.log.retiring_cut().is_some() {
+                self.checkpoint_step(true)?;
+            } else if log_full {
+                // Only the cut: the next commit writes the tree, so commits
+                // still come between the two, as with the thread.
+                self.checkpoint_step(false)?;
             }
             Ok(txn)
         })
@@ -607,19 +783,34 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         self.visible.fetch_max(durable, Ordering::AcqRel);
     }
 
-    /// Moves versions older than every open snapshot into the tree.
-    fn fold(&self) -> Result<()> {
+    /// Moves versions older than every open snapshot into the tree, up to
+    /// the cut of a checkpoint in progress. Unless `wait`, does nothing
+    /// while another thread holds the tree.
+    fn fold(&self, wait: bool) -> Result<()> {
         let limit = {
             let snapshots = lock(&self.snapshots);
             let visible = self.visible.load(Ordering::Acquire);
+            // Read after `visible`: a transaction past a cut is visible only
+            // after the cut set the cap (both happen under the commit lock),
+            // so a fold that sees it also sees the cap.
+            let cap = self.fold_cap.load(Ordering::Acquire);
             snapshots
                 .oldest()
                 .map_or(visible, |oldest| oldest.min(visible))
+                .min(cap)
         };
         if limit <= self.folded.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut tree = lock(&self.tree);
+        let mut tree = if wait {
+            lock(&self.tree)
+        } else {
+            match self.tree.try_lock() {
+                Ok(tree) => tree,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            }
+        };
         if limit <= self.folded.load(Ordering::Acquire) {
             return Ok(()); // another fold got here first
         }
@@ -666,21 +857,49 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
 
     /// Writes every committed change to the database file and empties the
     /// log. Returns `false`, doing nothing, if an open snapshot still needs
-    /// versions that only the log and memory hold.
+    /// versions that only the log and memory hold, or a transaction still
+    /// open holds a large value in the log. Waits for a checkpoint in
+    /// progress to finish first.
     pub fn checkpoint(&self) -> Result<bool> {
         self.check_poisoned()?;
-        self.guard(|| self.checkpoint_inner())
+        self.guard(|| {
+            let target = self.last_txn();
+            // The first step may finish a checkpoint from before `target`.
+            while self.checkpointed.load(Ordering::Acquire) < target {
+                if !self.checkpoint_step(true)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
     }
 
-    fn checkpoint_inner(&self) -> Result<bool> {
-        // No commits while the log is reset.
-        let last_txn = lock(&self.commit);
-        // A transaction still open has blobs in the log that a reset would
-        // discard. (One may write a blob after this check; then the reset
-        // below declines, and a later checkpoint resets.)
-        if self.log.is_pinned() {
-            return Ok(false);
-        }
+    /// Takes a checkpoint one step further: finishes the one in progress
+    /// if its snapshots allow, or else starts one with a cut, and finishes
+    /// it at once if `finish_new`. Returns `true` if a checkpoint finished,
+    /// or none was needed. See "Checkpoints".
+    fn checkpoint_step(&self, finish_new: bool) -> Result<bool> {
+        let _one_at_a_time = lock(&self.checkpointing);
+        let cut = match self.log.retiring_cut() {
+            Some(cut) => cut,
+            None => {
+                // No commits while the log is cut.
+                let last_txn = lock(&self.commit);
+                if *last_txn == self.checkpointed.load(Ordering::Acquire) {
+                    return Ok(true);
+                }
+                // A transaction still open may hold a blob in the segment;
+                // then a later checkpoint cuts.
+                if !self.log.cut(*last_txn)? {
+                    return Ok(false);
+                }
+                self.fold_cap.store(*last_txn, Ordering::Release);
+                if !finish_new {
+                    return Ok(false);
+                }
+                *last_txn
+            }
+        };
         // The fold below takes only visible commits. The log needs no sync
         // for the checkpoint's sake: recovery skips the records the
         // checkpoint holds, and the reset's new salt fails the older ones.
@@ -689,37 +908,83 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             // still running has to finish it first; usually none is, and
             // this syncs nothing.
             Durability::Full => {
-                self.log.sync_all()?;
+                self.log.sync_through(cut)?;
                 self.publish_durable();
             }
             // Commits are visible before they are durable, and the
-            // checkpoint makes them durable.
+            // checkpoint makes them durable. The cut was inserted before it
+            // was taken.
             Durability::Batched(_) | Durability::NoSync => {
-                let inserted = self.inserted.load(Ordering::Acquire);
-                self.visible.fetch_max(inserted, Ordering::AcqRel);
+                self.visible.fetch_max(cut, Ordering::AcqRel);
             }
         }
-        self.fold()?;
-        if self.folded.load(Ordering::Acquire) < *last_txn {
+        // Set before the fold looks at the snapshots, so a snapshot that
+        // closes after it wakes the checkpoint thread.
+        self.waiting_for_snapshots.store(true, Ordering::Release);
+        self.fold(true)?;
+        if self.folded.load(Ordering::Acquire) < cut {
             return Ok(false);
         }
+        self.waiting_for_snapshots.store(false, Ordering::Release);
+        // A fold past the cut would put transactions in the checkpoint that
+        // recovery then replays again, over newer ones.
+        debug_assert_eq!(self.folded.load(Ordering::Acquire), cut);
         {
+            // Folds stop at the cut, so the tree holds exactly the
+            // transactions up to it. Commits go on meanwhile; their folds
+            // skip the tree while this holds it.
             let mut tree = lock(&self.tree);
-            tree.commit_checkpoint(*last_txn)?;
+            self.set_writing(true);
+            let written = tree.commit_checkpoint(cut);
+            self.set_writing(false);
+            written?;
             // The same data, now read from pages: the nodes it held in
             // memory can go once readers drop the old snapshot.
             self.publish(&tree);
         }
-        self.checkpointed.store(*last_txn, Ordering::Release);
-        self.log.reset(*last_txn)
+        self.checkpointed.store(cut, Ordering::Release);
+        // Blobs before the cut move: the tree published above holds them.
+        self.log.finish()?;
+        self.fold_cap.store(u64::MAX, Ordering::Release);
+        Ok(true)
     }
 
-    /// Checkpoints and closes the store, leaving the log empty.
-    pub fn close(self) -> Result<()> {
-        // No snapshot can be open: they borrow the store.
-        let done = self.checkpoint()?;
-        debug_assert!(done);
-        Ok(())
+    /// Marks the checkpoint's write of the tree as running or done, and
+    /// wakes the commits held back by it.
+    fn set_writing(&self, writing: bool) {
+        lock(&self.ckpt).writing = writing;
+        if !writing {
+            self.ckpt_changed.notify_all();
+        }
+    }
+
+    /// Asks the checkpoint thread for a checkpoint step.
+    fn request_checkpoint(&self) {
+        if self.background.load(Ordering::Acquire) {
+            lock(&self.ckpt).requested = true;
+            self.ckpt_changed.notify_all();
+        }
+    }
+
+    /// Backpressure: while a checkpoint writes the tree and the log has
+    /// grown to twice [`Options::checkpoint_bytes`] since its cut, a commit
+    /// waits for it. Without the limit, a checkpoint that falls behind
+    /// would leave the log, and the overlay in memory, to grow without
+    /// bound.
+    fn wait_for_checkpoint(&self) -> Result<()> {
+        let limit = self.options.checkpoint_bytes.saturating_mul(2);
+        if !self.background.load(Ordering::Acquire) || self.log.records_len() < limit {
+            return Ok(());
+        }
+        let mut state = lock(&self.ckpt);
+        while state.writing && self.log.records_len() >= limit {
+            state = self
+                .ckpt_changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+        self.check_poisoned()
     }
 
     /// The last committed transaction.
@@ -755,7 +1020,8 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         lock(&self.tree)
     }
 
-    pub fn log(&self) -> &Log<L> {
+    /// The log's two segments. For inspection and tests.
+    pub fn log(&self) -> &Segments<L> {
         &self.log
     }
 }
@@ -803,7 +1069,7 @@ struct TimerState {
 
 impl SyncTimer {
     /// Starts the thread, or returns `None` where threads are unavailable.
-    fn start<L: Storage + 'static>(log: Arc<Log<L>>) -> Option<Self> {
+    fn start<L: Storage + 'static>(log: Arc<Segments<L>>) -> Option<Self> {
         let shared = Arc::new(TimerShared {
             state: Mutex::default(),
             wake: Condvar::new(),
@@ -832,7 +1098,7 @@ impl SyncTimer {
 }
 
 impl TimerShared {
-    fn run<L: Storage + 'static>(&self, log: &Log<L>) {
+    fn run<L: Storage + 'static>(&self, log: &Segments<L>) {
         loop {
             let mut state = lock(&self.state);
             let stopping = loop {
@@ -908,8 +1174,8 @@ static NO_WRITES: BTreeMap<Key, Option<Data>> = BTreeMap::new();
 /// commits, folds and checkpoints proceed while it is open. It sees exactly
 /// its snapshot (plus, for a write transaction, that transaction's changes
 /// as they were when the iterator was made).
-pub struct Iter<'a, D: Storage, L: Storage + 'static> {
-    store: &'a Store<D, L>,
+pub struct Iter<'a, D: Storage + 'static, L: Storage + 'static> {
+    store: &'a Core<D, L>,
     snapshot: u64,
     /// The current chunk: the tree's part, copied out as it is taken, and
     /// the overlay's, which overrides it.
@@ -930,7 +1196,7 @@ pub struct Iter<'a, D: Storage, L: Storage + 'static> {
 
 type OwnWrites<'a> = Box<dyn Iterator<Item = (&'a Key, &'a Option<Data>)> + 'a>;
 
-impl<D: Storage, L: Storage + 'static> Iter<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> Iter<'_, D, L> {
     /// Reads the next chunk, if the current one is used up and the range
     /// goes on.
     fn refill(&mut self) -> Result<()> {
@@ -973,7 +1239,7 @@ impl<D: Storage, L: Storage + 'static> Iter<'_, D, L> {
     }
 }
 
-impl<D: Storage, L: Storage + 'static> Iterator for Iter<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1038,12 +1304,12 @@ impl<D: Storage, L: Storage + 'static> Iterator for Iter<'_, D, L> {
 
 /// A read snapshot. It sees the same data however long it stays open, and
 /// it holds back folding and checkpoints while it does: keep it short.
-pub struct ReadTx<'a, D: Storage, L: Storage + 'static> {
-    store: &'a Store<D, L>,
+pub struct ReadTx<'a, D: Storage + 'static, L: Storage + 'static> {
+    store: &'a Core<D, L>,
     snapshot: u64,
 }
 
-impl<D: Storage, L: Storage + 'static> ReadTx<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
     /// The transaction this snapshot sees up to.
     pub fn snapshot(&self) -> u64 {
         self.snapshot
@@ -1078,7 +1344,7 @@ impl<D: Storage, L: Storage + 'static> ReadTx<'_, D, L> {
     }
 }
 
-impl<D: Storage, L: Storage + 'static> Drop for ReadTx<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> Drop for ReadTx<'_, D, L> {
     fn drop(&mut self) {
         self.store.end(self.snapshot);
     }
@@ -1086,17 +1352,17 @@ impl<D: Storage, L: Storage + 'static> Drop for ReadTx<'_, D, L> {
 
 /// A write transaction on a snapshot. Reads through it see its own changes.
 /// Dropping it discards them.
-pub struct WriteTx<'a, D: Storage, L: Storage + 'static> {
-    store: &'a Store<D, L>,
+pub struct WriteTx<'a, D: Storage + 'static, L: Storage + 'static> {
+    store: &'a Core<D, L>,
     /// `None` once `commit` has taken over unregistering it.
     snapshot: Option<u64>,
     writes: BTreeMap<Key, Option<Data>>,
-    /// Blobs this transaction wrote to the log, which stay pinned until it
-    /// commits or is dropped.
-    pins: usize,
+    /// Blobs this transaction wrote to each log segment, which stay pinned
+    /// until it commits or is dropped.
+    pins: [usize; 2],
 }
 
-impl<D: Storage, L: Storage + 'static> WriteTx<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
     fn snapshot(&self) -> u64 {
         self.snapshot.expect("open until commit")
     }
@@ -1109,7 +1375,9 @@ impl<D: Storage, L: Storage + 'static> WriteTx<'_, D, L> {
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_limits(key, value.len() as u64)?;
         let data = if value.len() > self.store.options.blob_threshold {
-            Data::Blob(self.store.log.write_blob(value)?)
+            let (blob, segment) = self.store.log.write_blob(value)?;
+            self.pins[segment] += 1;
+            Data::Blob(blob)
         } else {
             Data::Inline(value.to_vec())
         };
@@ -1124,7 +1392,9 @@ impl<D: Storage, L: Storage + 'static> WriteTx<'_, D, L> {
     pub fn put_from(&mut self, key: &[u8], len: u64, mut reader: impl std::io::Read) -> Result<()> {
         self.check_limits(key, len)?;
         let data = if len as usize > self.store.options.blob_threshold {
-            Data::Blob(self.store.log.write_blob_from(len, reader)?)
+            let (blob, segment) = self.store.log.write_blob_from(len, reader)?;
+            self.pins[segment] += 1;
+            Data::Blob(blob)
         } else {
             let mut value = vec![0u8; len as usize];
             reader.read_exact(&mut value)?;
@@ -1135,9 +1405,6 @@ impl<D: Storage, L: Storage + 'static> WriteTx<'_, D, L> {
     }
 
     fn insert_put(&mut self, key: &[u8], data: Data) {
-        if matches!(data, Data::Blob(_)) {
-            self.pins += 1;
-        }
         self.writes.insert(key.to_vec(), Some(data));
     }
 
@@ -1209,7 +1476,7 @@ impl<D: Storage, L: Storage + 'static> WriteTx<'_, D, L> {
     }
 }
 
-impl<D: Storage, L: Storage + 'static> Drop for WriteTx<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> Drop for WriteTx<'_, D, L> {
     fn drop(&mut self) {
         if let Some(snapshot) = self.snapshot.take() {
             self.store.end(snapshot);
@@ -1244,8 +1511,8 @@ impl<D: Storage> Source<D> {
 /// log while the reader is open; the reader then finds the value again at
 /// its snapshot and carries on from the same position. The whole value is
 /// checked against its checksum once it has been read to the end.
-pub struct ValueReader<'a, D: Storage, L: Storage + 'static> {
-    store: &'a Store<D, L>,
+pub struct ValueReader<'a, D: Storage + 'static, L: Storage + 'static> {
+    store: &'a Core<D, L>,
     key: Key,
     /// The snapshot to find the value in again if it moves, or `None` for a
     /// write transaction's own value, which never moves.
@@ -1257,8 +1524,8 @@ pub struct ValueReader<'a, D: Storage, L: Storage + 'static> {
     expected_crc: Option<u32>,
 }
 
-impl<'a, D: Storage, L: Storage + 'static> ValueReader<'a, D, L> {
-    fn new(store: &'a Store<D, L>, key: &[u8], snapshot: Option<u64>, source: Source<D>) -> Self {
+impl<'a, D: Storage + 'static, L: Storage + 'static> ValueReader<'a, D, L> {
+    fn new(store: &'a Core<D, L>, key: &[u8], snapshot: Option<u64>, source: Source<D>) -> Self {
         let expected_crc = match &source {
             Source::Data(Data::Blob(b)) => b.checksum(),
             _ => None,
@@ -1344,7 +1611,7 @@ impl<'a, D: Storage, L: Storage + 'static> ValueReader<'a, D, L> {
     }
 }
 
-impl<D: Storage, L: Storage + 'static> std::io::Read for ValueReader<'_, D, L> {
+impl<D: Storage + 'static, L: Storage + 'static> std::io::Read for ValueReader<'_, D, L> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.read_some(buf).map_err(|e| match e {
             Error::Io(e) => e,
@@ -1360,15 +1627,28 @@ mod tests {
     use crate::storage::format::MIN_PAGE_SIZE;
     use crate::storage::vfs::MemStorage;
 
+    /// Checkpoints run on the committing thread, so tests see each step
+    /// where it happens. The tests of the checkpoint thread turn it on.
     fn options() -> Options {
         Options {
             page_size: MIN_PAGE_SIZE,
+            background_checkpoints: false,
             ..Options::default()
         }
     }
 
+    fn mem_logs() -> [MemStorage; 2] {
+        [MemStorage::new(), MemStorage::new()]
+    }
+
     fn new_store() -> Store<MemStorage, MemStorage> {
-        Store::open(MemStorage::new(), MemStorage::new(), options()).unwrap()
+        Store::open(MemStorage::new(), mem_logs(), options()).unwrap()
+    }
+
+    /// Copies of the log's segments, as a crash would leave them with
+    /// every write kept.
+    fn log_images<D: Storage>(s: &Store<D, MemStorage>) -> [MemStorage; 2] {
+        [0, 1].map(|i| MemStorage::from_vec(s.log.log(i).storage().to_vec()))
     }
 
     fn reopen(
@@ -1376,8 +1656,7 @@ mod tests {
         options: Options,
     ) -> Store<MemStorage, MemStorage> {
         let db = MemStorage::from_vec(s.tree().pager().storage().to_vec());
-        let log = MemStorage::from_vec(s.log.storage().to_vec());
-        Store::open(db, log, options).unwrap()
+        Store::open(db, log_images(s), options).unwrap()
     }
 
     fn put<D: Storage, L: Storage + 'static>(s: &Store<D, L>, k: &[u8], v: &[u8]) -> u64 {
@@ -1426,7 +1705,7 @@ mod tests {
             checkpoint_bytes: u64::MAX,
             ..options()
         };
-        let s = Store::open(MemStorage::new(), MemStorage::new(), options).unwrap();
+        let s = Store::open(MemStorage::new(), mem_logs(), options).unwrap();
         let n = FOLD_CHANGES / 4;
         let key = |i: usize| format!("k{i:06}").into_bytes();
         let write = |round: u8| {
@@ -1621,11 +1900,11 @@ mod tests {
         let reader = s.read().unwrap();
         put(&s, b"k", b"2");
         assert!(!s.checkpoint().unwrap(), "the reader still needs version 1");
-        assert!(s.log.records_len() > 0);
+        assert!(s.log.total_len() > 0);
         assert_eq!(reader.get(b"k").unwrap(), Some(b"1".to_vec()));
         drop(reader);
         assert!(s.checkpoint().unwrap());
-        assert_eq!(s.log.records_len(), 0);
+        assert_eq!(s.log.total_len(), 0);
         assert_eq!(s.tree().pager().header().checkpoint_txn, 2);
         s.tree().check().unwrap();
     }
@@ -1644,7 +1923,7 @@ mod tests {
             checkpoint_bytes: 4096,
             ..options()
         };
-        let s = Store::open(MemStorage::new(), MemStorage::new(), opts.clone()).unwrap();
+        let s = Store::open(MemStorage::new(), mem_logs(), opts.clone()).unwrap();
         for i in 0..500u32 {
             put(&s, format!("key{i:05}").as_bytes(), &[7; 40]);
             assert!(s.log.records_len() < 4096);
@@ -1660,10 +1939,15 @@ mod tests {
 
     #[test]
     fn checkpoint_and_close_empty_the_log() {
-        let (db, log) = (MemStorage::new(), Arc::new(MemStorage::new()));
-        let records = || log.size().unwrap() - crate::storage::log::RECORDS_START;
+        let db = Arc::new(MemStorage::new());
+        let logs = [Arc::new(MemStorage::new()), Arc::new(MemStorage::new())];
+        let records = || {
+            logs.iter()
+                .map(|log| log.size().unwrap() - crate::storage::log::RECORDS_START)
+                .sum::<u64>()
+        };
 
-        let s = Store::open(&db, log.clone(), options()).unwrap();
+        let s = Store::open(db.clone(), logs.clone(), options()).unwrap();
         let mut tx = s.write().unwrap();
         tx.put(b"k", b"v").unwrap();
         tx.commit().unwrap();
@@ -1679,7 +1963,7 @@ mod tests {
         s.close().unwrap();
         assert_eq!(records(), 0, "close leaves an empty log");
 
-        let s = Store::open(&db, log.clone(), options()).unwrap();
+        let s = Store::open(db, logs.clone(), options()).unwrap();
         assert_eq!(s.get(b"k").unwrap(), Some(b"w".to_vec()));
         assert_eq!(s.tree().pager().header().checkpoint_txn, 2);
     }
@@ -1750,7 +2034,7 @@ mod tests {
 
     #[test]
     fn large_values_go_to_the_log_once_and_stream_back() {
-        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
         let big = pattern(300_000, 1);
         let mut tx = s.write().unwrap();
         let before = s.log.records_len();
@@ -1801,7 +2085,7 @@ mod tests {
 
     #[test]
     fn a_value_reader_survives_a_checkpoint_that_moves_its_value() {
-        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
         let big = pattern(200_000, 3);
         put(&s, b"k", &big);
         let r = s.read().unwrap();
@@ -1839,7 +2123,7 @@ mod tests {
 
     #[test]
     fn iterators_survive_a_checkpoint_that_moves_their_values() {
-        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
         let value = |i: u32| pattern(1000 + i as usize, i as u8);
         // Blobs folded into the tree, which holds them in the log until a
         // checkpoint, and newer blobs in the overlay.
@@ -1901,7 +2185,7 @@ mod tests {
 
     #[test]
     fn open_transactions_with_blobs_postpone_log_resets() {
-        let s = Store::open(MemStorage::new(), MemStorage::new(), blob_options()).unwrap();
+        let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
         put(&s, b"a", b"1");
         let mut pending = s.write().unwrap();
         pending.put(b"big", &pattern(1000, 5)).unwrap();
@@ -2127,8 +2411,7 @@ mod tests {
     fn a_new_database_ignores_a_stale_log() {
         let old = new_store();
         put(&old, b"old", b"x");
-        let stale_log = MemStorage::from_vec(old.log.storage().to_vec());
-        let s = Store::open(MemStorage::new(), stale_log, options()).unwrap();
+        let s = Store::open(MemStorage::new(), log_images(&old), options()).unwrap();
         assert_eq!(s.get(b"old").unwrap(), None);
         assert_eq!(s.last_txn(), 0);
     }
@@ -2139,15 +2422,14 @@ mod tests {
         put(&a, b"a", b"1");
         let b = new_store();
         let db = MemStorage::from_vec(a.tree().pager().storage().to_vec());
-        let wrong_log = MemStorage::from_vec(b.log.storage().to_vec());
         assert!(matches!(
-            Store::open(db, wrong_log, options()),
+            Store::open(db, log_images(&b), options()),
             Err(Error::Corrupt(_))
         ));
     }
 
     #[test]
-    fn open_path_uses_two_files() {
+    fn open_path_uses_a_database_file_and_two_log_files() {
         let dir = std::env::temp_dir().join(format!("ringdb-store-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.pdb");
@@ -2164,6 +2446,7 @@ mod tests {
         let s = Store::open_path(&path, Options::default()).unwrap();
         assert_eq!(s.get(b"k").unwrap(), Some(b"v".to_vec()));
         assert!(dir.join("app.pdb-log").exists());
+        assert!(dir.join("app.pdb-log2").exists());
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2176,6 +2459,14 @@ mod tests {
     }
 
     impl Gated {
+        fn open() -> Gated {
+            Gated {
+                inner: MemStorage::new(),
+                closed: std::sync::Mutex::new(false),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
         fn set_closed(&self, closed: bool) {
             *self.closed.lock().unwrap() = closed;
             self.changed.notify_all();
@@ -2206,12 +2497,10 @@ mod tests {
 
     #[test]
     fn under_full_durability_readers_never_see_a_commit_before_it_is_durable() {
-        let log = Arc::new(Gated {
-            inner: MemStorage::new(),
-            closed: std::sync::Mutex::new(false),
-            changed: std::sync::Condvar::new(),
-        });
-        let s = Store::open(MemStorage::new(), log.clone(), options()).unwrap();
+        let logs = [(); 2].map(|()| Arc::new(Gated::open()));
+        let s = Store::open(MemStorage::new(), logs.clone(), options()).unwrap();
+        // Commits go to the first segment until a checkpoint.
+        let log = &logs[0];
         log.set_closed(true);
         // If an assertion fails, open the gate so the committer can finish
         // and the test fails instead of hanging.
@@ -2222,7 +2511,7 @@ mod tests {
             }
         }
         std::thread::scope(|scope| {
-            let _reopen = Reopen(&log);
+            let _reopen = Reopen(log);
             let committer = scope.spawn(|| {
                 let mut tx = s.write().unwrap();
                 tx.put(b"k", b"v").unwrap();
@@ -2250,46 +2539,48 @@ mod tests {
     type Disk = Arc<FaultyStorage>;
 
     /// Opens a store on a simulated disk, so tests can see what a power cut
-    /// would keep.
-    fn on_disk(durability: Durability) -> (Disk, Disk, Store<Disk, Disk>) {
+    /// would keep. Commits go to the first log segment until a checkpoint.
+    fn on_disk(durability: Durability) -> (Disk, [Disk; 2], Store<Disk, Disk>) {
         let db = Arc::new(FaultyStorage::new());
-        let log = Arc::new(db.on_same_disk());
+        let logs = [(); 2].map(|()| Arc::new(db.on_same_disk()));
         let opts = Options {
             durability,
             ..options()
         };
-        let s = Store::open(db.clone(), log.clone(), opts).unwrap();
-        (db, log, s)
+        let s = Store::open(db.clone(), logs.clone(), opts).unwrap();
+        (db, logs, s)
     }
 
     /// What reopening after a power cut right now finds at `key`.
-    fn after_power_cut(db: &FaultyStorage, log: &FaultyStorage, key: &[u8]) -> Option<Vec<u8>> {
+    fn after_power_cut(db: &FaultyStorage, logs: &[Disk; 2], key: &[u8]) -> Option<Vec<u8>> {
         let db = FaultyStorage::from_vec(db.crash_image(CrashMode::LoseUnsynced));
-        let log = db.on_same_disk_with(log.crash_image(CrashMode::LoseUnsynced));
-        Store::open(db, log, options()).unwrap().get(key).unwrap()
+        let logs = logs
+            .each_ref()
+            .map(|log| db.on_same_disk_with(log.crash_image(CrashMode::LoseUnsynced)));
+        Store::open(db, logs, options()).unwrap().get(key).unwrap()
     }
 
     #[test]
     fn batched_commits_are_synced_in_the_background() {
         let every = Duration::from_millis(300);
-        let (db, log, s) = on_disk(Durability::Batched(every));
+        let (db, logs, s) = on_disk(Durability::Batched(every));
         let start = Instant::now();
         put(&s, b"k", b"v");
         assert!(s.durable_txn() < 1, "the commit waited for a sync");
-        assert_eq!(after_power_cut(&db, &log, b"k"), None);
+        assert_eq!(after_power_cut(&db, &logs, b"k"), None);
         // Nothing else happens: the timer alone must sync it.
         while s.durable_txn() < 1 {
             assert!(start.elapsed() < Duration::from_secs(10), "never synced");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(start.elapsed() >= every, "synced before the interval");
-        assert_eq!(after_power_cut(&db, &log, b"k"), Some(b"v".to_vec()));
+        assert_eq!(after_power_cut(&db, &logs, b"k"), Some(b"v".to_vec()));
     }
 
     #[test]
     fn a_stream_of_batched_commits_does_not_postpone_syncs() {
         let every = Duration::from_millis(100);
-        let (_db, _log, s) = on_disk(Durability::Batched(every));
+        let (_db, _logs, s) = on_disk(Durability::Batched(every));
         let start = Instant::now();
         let mut synced_during_stream = false;
         while start.elapsed() < Duration::from_secs(1) {
@@ -2307,7 +2598,7 @@ mod tests {
 
     #[test]
     fn dropping_a_batched_store_syncs_its_last_commits() {
-        let (db, log, s) = on_disk(Durability::Batched(Duration::from_secs(3600)));
+        let (db, logs, s) = on_disk(Durability::Batched(Duration::from_secs(3600)));
         put(&s, b"k", b"v");
         let start = Instant::now();
         drop(s);
@@ -2315,13 +2606,13 @@ mod tests {
             start.elapsed() < Duration::from_secs(10),
             "waited for the timer"
         );
-        assert_eq!(after_power_cut(&db, &log, b"k"), Some(b"v".to_vec()));
+        assert_eq!(after_power_cut(&db, &logs, b"k"), Some(b"v".to_vec()));
     }
 
     #[test]
     fn a_failed_background_sync_poisons_the_store() {
-        let (_db, log, s) = on_disk(Durability::Batched(Duration::ZERO));
-        log.fail_syncs(1);
+        let (_db, logs, s) = on_disk(Durability::Batched(Duration::ZERO));
+        logs[0].fail_syncs(1);
         put(&s, b"k", b"v");
         let start = Instant::now();
         while s.get(b"k").is_ok() {
@@ -2355,12 +2646,8 @@ mod tests {
 
     #[test]
     fn readers_do_not_wait_for_a_checkpoint() {
-        let db = Gated {
-            inner: MemStorage::new(),
-            closed: std::sync::Mutex::new(false),
-            changed: std::sync::Condvar::new(),
-        };
-        let s = Store::open(&db, MemStorage::new(), options()).unwrap();
+        let db = Arc::new(Gated::open());
+        let s = Store::open(db.clone(), mem_logs(), options()).unwrap();
         let mut tx = s.write().unwrap();
         for i in 0..500 {
             tx.put(&k(i), b"v").unwrap();
@@ -2400,6 +2687,124 @@ mod tests {
             assert!(checkpoint.join().unwrap());
         });
         assert_eq!(s.durable_txn(), 1);
+    }
+
+    /// Checkpoints on the store's thread, after 4 KiB of log.
+    fn background_options() -> Options {
+        Options {
+            background_checkpoints: true,
+            checkpoint_bytes: 4096,
+            ..options()
+        }
+    }
+
+    /// Waits, up to 10 seconds, for `done`.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Opens the gate when dropped, so a failed assertion fails the test
+    /// instead of leaving the checkpoint thread, which the store's drop
+    /// joins, stuck in a sync.
+    struct OpenOnDrop<'a>(&'a Gated);
+
+    impl Drop for OpenOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set_closed(false);
+        }
+    }
+
+    /// Opens a store whose checkpoints get stuck in their sync of the
+    /// database file, fills the log, and waits until the checkpoint thread
+    /// is stuck. Returns the checkpoint's cut.
+    fn stuck_checkpoint(db: &Arc<Gated>) -> (Store<Arc<Gated>, MemStorage>, u64) {
+        let s = Store::open(db.clone(), mem_logs(), background_options()).unwrap();
+        db.set_closed(true);
+        let mut i = 0;
+        while s.log.records_len() < s.options.checkpoint_bytes {
+            put(&s, &k(i), b"v");
+            i += 1;
+        }
+        wait_until("stuck", || lock(&s.ckpt).writing);
+        let cut = s.log.retiring_cut().unwrap();
+        (s, cut)
+    }
+
+    #[test]
+    fn commits_do_not_wait_for_a_checkpoint() {
+        let db = Arc::new(Gated::open());
+        let (s, cut) = stuck_checkpoint(&db);
+        let _open = OpenOnDrop(&db);
+        for i in 0..10 {
+            assert_eq!(put(&s, &k(100_000 + i), b"v"), cut + 1 + i as u64);
+        }
+        assert_eq!(s.get(&k(100_000)).unwrap(), Some(b"v".to_vec()));
+        assert!(lock(&s.ckpt).writing, "the checkpoint is still stuck");
+        assert!(s.checkpointed.load(Ordering::Acquire) < cut);
+
+        db.set_closed(false);
+        wait_until("checkpointed", || {
+            s.checkpointed.load(Ordering::Acquire) == cut
+        });
+        assert_eq!(s.log.retiring_cut(), None);
+        assert_eq!(s.tree().pager().header().checkpoint_txn, cut);
+        s.close().unwrap();
+    }
+
+    #[test]
+    fn commits_wait_once_checkpoints_fall_behind() {
+        let db = Arc::new(Gated::open());
+        let (s, cut) = stuck_checkpoint(&db);
+        let _open = OpenOnDrop(&db);
+        let limit = 2 * s.options.checkpoint_bytes;
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut i = 100_000;
+                while s.log.records_len() < limit {
+                    put(&s, &k(i), b"v");
+                    i += 1;
+                }
+                put(&s, b"held back", b"v")
+            });
+            wait_until("filled", || s.log.records_len() >= limit);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!writer.is_finished(), "a commit past the limit went on");
+            assert_eq!(s.get(b"held back").unwrap(), None);
+            db.set_closed(false);
+            writer.join().unwrap();
+        });
+        assert!(s.checkpointed.load(Ordering::Acquire) >= cut);
+        assert_eq!(s.get(b"held back").unwrap(), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_checkpoint_waiting_for_a_snapshot_resumes_when_it_closes() {
+        let s = Store::open(MemStorage::new(), mem_logs(), background_options()).unwrap();
+        let reader = s.read().unwrap();
+        let mut i = 0;
+        while s.log.records_len() < s.options.checkpoint_bytes {
+            put(&s, &k(i), b"v");
+            i += 1;
+        }
+        wait_until("cut", || s.log.retiring_cut().is_some());
+        let cut = s.log.retiring_cut().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            s.checkpointed.load(Ordering::Acquire),
+            0,
+            "the reader needs txn 0"
+        );
+        assert_eq!(reader.get(&k(0)).unwrap(), None);
+        // No commit follows: closing the snapshot alone wakes the thread.
+        drop(reader);
+        wait_until("checkpointed", || {
+            s.checkpointed.load(Ordering::Acquire) == cut
+        });
+        assert_eq!(s.log.retiring_cut(), None);
     }
 
     #[test]

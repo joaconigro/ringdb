@@ -24,6 +24,10 @@ cargo bench --bench compare -- scan    # groups whose name has "scan"
   matches RingDB's guarantee; adding it is on the roadmap (M1.5).
 - SQLite stores the pairs in a `WITHOUT ROWID` table, so its primary key
   B-tree holds them directly, as the other two do.
+- RingDB checkpoints on a thread of its own (the default since M1.5),
+  except in the recent-keys scan group: there the thread would move the
+  preloaded keys to the tree within a second, and the group measures
+  reads from the version overlay.
 - The read groups preload 100,000 keys and then checkpoint (RingDB, and
   SQLite's WAL), so they read from each engine's tree. The `_cold` groups
   give each engine a 256 KiB cache instead (64 RingDB pages), so most
@@ -88,7 +92,10 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
 - **Large values pay for checkpoints and page-sized I/O.** Every 4 MiB of
   log (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
   values into pages and syncs. With 1 MiB puts that is a checkpoint every
-  4 puts, at four syncs each (one since M1.5): 70% of the time. Each value is written twice
+  4 puts, at four syncs each (one since M1.5): 70% of the time. Since
+  M1.5 the checkpoint runs on its own thread, so a put waits for it only
+  once the log reaches twice that size (on Linux, with syncs that cost
+  nothing in `/tmp`: 670 → 567 µs per put). Each value is written twice
   (to the log, then to pages, one write call per page; per MiB since
   M1.5), and overwriting a
   value first reads its old chain of pages to find which ones to free. A
@@ -96,6 +103,15 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
 - **Large reads go a page at a time.** Getting a 1 MiB value takes 257
   read calls. One call for the whole value takes 61 µs, 69 µs with its
   checksum, against redb's 99 µs.
+
+- **A thread of its own costs single-threaded bulk inserts about 10%.**
+  Measured on Linux on 2026-12-21: inserting 10,000 pairs in one
+  transaction went from 2.05 to 2.28 ms with the checkpoint thread, which
+  sits idle during it. An idle thread of any kind costs the same: glibc's
+  allocator takes a faster path while a process has a single thread, and
+  RingDB's commit allocates each key and value. Single-put commits got
+  faster (no sync: 4.6 → 3.3 µs; durable, on `/tmp`: 7.0 → 2.4 µs), as
+  they no longer pay for checkpoints.
 
 ## Where the time goes
 

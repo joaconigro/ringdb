@@ -131,9 +131,13 @@ impl Probe {
         let options = Options {
             durability: Durability::NoSync,
             cache_pages: cache_bytes / 4096,
+            // On the committing thread, so each phase's counts are its own.
+            background_checkpoints: false,
             ..Options::default()
         };
-        let db = Store::open(file("db", &data), file("db-log", &log), options).unwrap();
+        // The log's two segments share one set of counters.
+        let logs = [file("db-log", &log), file("db-log2", &log)];
+        let db = Store::open(file("db", &data), logs, options).unwrap();
         Probe {
             db,
             data,
@@ -280,9 +284,11 @@ fn insert_then_checkpoint_in_memory(rounds: usize) {
         let options = Options {
             durability: Durability::NoSync,
             cache_pages: CACHE_BYTES / 4096,
+            background_checkpoints: false,
             ..Options::default()
         };
-        let db = Store::open(MemStorage::new(), MemStorage::new(), options).unwrap();
+        let logs = [MemStorage::new(), MemStorage::new()];
+        let db = Store::open(MemStorage::new(), logs, options).unwrap();
         let t = Instant::now();
         put_all(&db, &pairs);
         commit += t.elapsed();

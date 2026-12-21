@@ -249,11 +249,28 @@ own has no snapshot to look its target up in.
   - The tree's changed nodes stay in memory until a **checkpoint**, which
     writes them in one copy-on-write commit and records the last included
     transaction in the header. It runs when the log reaches a size threshold,
-    on close, and after recovery. The log is then reset. A checkpoint syncs
-    the data file once (see "File format") and never the log. An unsynced
-    reset never
-    writes the log header slot known to be durable, so a torn header
-    leaves the previous one.
+    on close, and after recovery. A checkpoint syncs the data file once (see
+    "File format") and never the log. An unsynced reset never writes the
+    log header slot known to be durable, so a torn header leaves the
+    previous one.
+  - The log is **two segments**, each a file of its own (`<db>-log` and
+    `<db>-log2`; `src/storage/segments.rs`), so commits never wait for a
+    checkpoint. A checkpoint **cuts** the log at the last commit: the other
+    segment becomes the one commits append to. It then folds the
+    transactions up to the cut, and no further, writes the tree, and resets
+    the segment before the cut. By default it runs on a thread of the
+    store's own; commits go on meanwhile, and their folds skip the tree
+    while the checkpoint holds it. While it writes, a commit waits once the
+    log has grown to twice the threshold since the cut (**backpressure**),
+    so a slow disk cannot let the log, and the overlay, grow without bound.
+    The thread holds the store's state, so `Store::open` needs `'static`
+    storages. With `Options::background_checkpoints` off, or where threads
+    are unavailable, the commit that fills the log cuts it and the next one
+    does the rest.
+  - Recovery replays the two segments as one chain of consecutive
+    transactions from the tree's checkpoint. A sync of a commit after the
+    cut first syncs the segment before it, so an acknowledged commit never
+    depends on unsynced records before it.
   - The log grows in zero-filled chunks, so most appends don't change the
     file size and a durable commit costs one cheap `fdatasync`. On ext4 and
     NVMe that is about 7,000 durable commits/s, against 3,200 for committing
@@ -288,9 +305,11 @@ own has no snapshot to look its target up in.
     there, like a torn record: a sync covers the blob written before its
     transaction, so that transaction was never synced.
   - A blob is **pinned** from `put` until its transaction commits or is
-    dropped, and a log reset waits for no pins, since it would discard the
-    blob: an open transaction holding a large value postpones checkpoints,
-    as an open snapshot does. Blobs of dropped transactions stay in the log
+    dropped, and a cut waits for no pins in the segment it would retire,
+    since resetting it would discard the blob: an open transaction holding
+    a large value postpones checkpoints, as an open snapshot does. A
+    transaction's blobs and its commit record are therefore always in the
+    same segment. Blobs of dropped transactions stay in the log
     until the next reset.
   - A reset moves every committed blob, since the checkpoint before it
     copied them into pages. A blob read checks the log's generation under a
@@ -420,9 +439,10 @@ own has no snapshot to look its target up in.
   - Under `Full`, a commit becomes visible to new snapshots only once it is
     durable. A reader therefore never sees, and never builds on, a commit
     that a crash could undo. The other modes make it visible at once.
-  - A checkpoint needs every transaction folded, so a snapshot held open
-    postpones checkpoints and lets the log grow, as with SQLite's WAL.
-    `Store::checkpoint` returns `false` when that happens.
+  - A checkpoint needs every transaction up to its cut folded, so a
+    snapshot held open postpones checkpoints and lets the log grow, as with
+    SQLite's WAL. `Store::checkpoint` returns `false` when that happens.
+    Closing the snapshot wakes the checkpoint thread.
 - **Readers never wait for the tree.** Folds and checkpoints build the new
   tree beside the published one, under a lock only writers take, and then
   publish it by swapping one `Arc`. A reader takes the published tree and
@@ -486,8 +506,9 @@ one version bump.
     hash could in theory be forged by an attacker who controls crashes.
   - Checkpoint pages are written one run of consecutive pages per call,
     not one page per call (done).
-  - Checkpoints move to the background, on a second log segment, so commits
-    never wait for one. Writers slow down if checkpoints fall behind.
+  - Checkpoints run in the background, on a second log segment, so
+    commits never wait for one. Writers slow down if checkpoints fall
+    behind (done).
 - **Large values are written twice and read a page at a time.** Today a
   value goes to the log, then to overflow pages at the checkpoint, and
   overwriting it first reads its old chain to find its pages. The plan is

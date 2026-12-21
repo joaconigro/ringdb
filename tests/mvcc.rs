@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use proptest::prelude::*;
@@ -23,15 +24,22 @@ fn options(durability: Durability, checkpoint_bytes: u64) -> Options {
         // Low, so a third of the values are blobs in the log until a
         // checkpoint moves them to pages.
         blob_threshold: 100,
+        // On the committing thread, so `reopen` copies the files between
+        // checkpoint steps, never during one.
+        background_checkpoints: false,
         ..Options::default()
     }
 }
 
+fn logs() -> [MemStorage; 2] {
+    [MemStorage::new(), MemStorage::new()]
+}
+
 fn reopen(s: S, opts: Options) -> S {
     let db = MemStorage::from_vec(s.tree().pager().storage().to_vec());
-    let log = MemStorage::from_vec(s.log().storage().to_vec());
+    let logs = [0, 1].map(|i| MemStorage::from_vec(s.log().log(i).storage().to_vec()));
     drop(s); // without close: recovery replays the log
-    Store::open(db, log, opts).unwrap()
+    Store::open(db, logs, opts).unwrap()
 }
 
 // ---- model test ----
@@ -101,7 +109,7 @@ struct Writer<'a> {
 }
 
 fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
-    let mut store: S = Store::open(MemStorage::new(), MemStorage::new(), opts.clone()).unwrap();
+    let mut store: S = Store::open(MemStorage::new(), logs(), opts.clone()).unwrap();
     // history[t] is the committed state after transaction t; `written[t]`
     // the keys transaction t wrote.
     let mut history: Vec<Model> = vec![Model::new()];
@@ -236,6 +244,10 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                         writers.remove(i % n);
                     }
                     Op::Checkpoint => {
+                        let last = history.len() as u64 - 1;
+                        let nothing_new = store.tree().pager().header().checkpoint_txn == last;
+                        // A commit that filled the log may have cut it.
+                        let cut_at_last = store.log().retiring_cut() == Some(last);
                         let done = store.checkpoint().unwrap();
                         let oldest = readers
                             .iter()
@@ -244,9 +256,11 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             .min();
                         // It can run exactly when no snapshot predates the
                         // last commit, and no open transaction has blobs in
-                        // the log that a reset would discard.
-                        let expect = oldest.is_none_or(|t| t == history.len() - 1)
-                            && !writers.iter().any(|w| w.pins_blobs);
+                        // the log that a new cut would retire. With nothing
+                        // to write, it is done at once.
+                        let pins = writers.iter().any(|w| w.pins_blobs);
+                        let expect = nothing_new
+                            || oldest.is_none_or(|t| t as u64 == last) && (cut_at_last || !pins);
                         prop_assert_eq!(
                             done,
                             expect,
@@ -329,8 +343,15 @@ fn balance(bytes: &[u8]) -> u64 {
 /// snapshot sees the same total. A lost update or a torn snapshot changes
 /// the total.
 fn bank(durability: Durability, checkpoint_bytes: u64) {
-    let opts = options(durability, checkpoint_bytes);
-    let store: S = Store::open(MemStorage::new(), MemStorage::new(), opts.clone()).unwrap();
+    let opts = Options {
+        background_checkpoints: true,
+        ..options(durability, checkpoint_bytes)
+    };
+    // Shared, so the files can be reopened once the store, and its
+    // checkpoint thread, are gone.
+    let db = Arc::new(MemStorage::new());
+    let logs = [Arc::new(MemStorage::new()), Arc::new(MemStorage::new())];
+    let store = Store::open(db.clone(), logs.clone(), opts.clone()).unwrap();
     {
         let mut tx = store.write().unwrap();
         for i in 0..ACCOUNTS {
@@ -440,7 +461,8 @@ fn bank(durability: Durability, checkpoint_bytes: u64) {
     assert_eq!(store.open_snapshots(), 0);
     store.tree().check().unwrap();
 
-    let store = reopen(store, opts);
+    drop(store); // without close: recovery replays the log
+    let store = Store::open(db, logs, opts).unwrap();
     let sum: u64 = store
         .range(Bound::Unbounded, Bound::Unbounded)
         .unwrap()

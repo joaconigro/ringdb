@@ -175,7 +175,7 @@ M2 builds on the read API, then the format changes, then the rest.
       point reads and recent scans unchanged. The fold still copies keys
       and values into the tree: moving them waits for the immutable overlay
       below, once readers capture overlay and tree together.
-- [ ] Background checkpoints on a second log segment, so commits never
+- [x] Background checkpoints on a second log segment, so commits never
       wait for one, with backpressure when checkpoints fall behind.
 
 ### Reads

@@ -6,6 +6,7 @@
 //! - `cache`: page cache with CLOCK eviction.
 //! - `format`: single-file layout: versioned header, fixed-size pages, checksums.
 //! - `log`: append-only log with group commit and crash recovery.
+//! - `segments`: the log in two segments, so commits go on during checkpoints.
 //! - `store`: transactions over the tree and the log, with recovery.
 //! - `betree`: the Bε-tree (B-tree shape, buffered writes in internal nodes).
 //! - `mvcc`: version overlay and snapshot registry for concurrent transactions.
@@ -24,6 +25,7 @@ pub mod format;
 pub mod fuzzing;
 pub mod log;
 pub mod mvcc;
+pub mod segments;
 pub mod store;
 pub mod vfs;
 

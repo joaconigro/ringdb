@@ -81,6 +81,11 @@ trait Engine: Sized {
         Self::open_with(dir, durable, CACHE_BYTES)
     }
     fn open_with(dir: &Path, durable: bool, cache_bytes: usize) -> Self;
+    /// Opens for reads of recent commits, without syncs: an engine that
+    /// would move them out of its log in the background leaves them there.
+    fn open_unsettled(dir: &Path, cache_bytes: usize) -> Self {
+        Self::open_with(dir, false, cache_bytes)
+    }
     /// Writes all pairs in one transaction.
     fn put_all(&self, pairs: &[(Vec<u8>, Vec<u8>)]);
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
@@ -95,6 +100,12 @@ trait Engine: Sized {
 
 struct Ring(Store<FileStorage, FileStorage>);
 
+impl Ring {
+    fn open_options(dir: &Path, options: Options) -> Self {
+        Ring(Store::open_path(dir.join("db.ringdb"), options).unwrap())
+    }
+}
+
 impl Engine for Ring {
     const NAME: &'static str = "ringdb";
 
@@ -108,7 +119,19 @@ impl Engine for Ring {
             cache_pages: cache_bytes / 4096,
             ..Options::default()
         };
-        Ring(Store::open_path(dir.join("db.ringdb"), options).unwrap())
+        Ring::open_options(dir, options)
+    }
+
+    /// Checkpoints on the committing thread: the thread would move the
+    /// preloaded keys from the version overlay to the tree within a second.
+    fn open_unsettled(dir: &Path, cache_bytes: usize) -> Self {
+        let options = Options {
+            durability: Durability::NoSync,
+            cache_pages: cache_bytes / 4096,
+            background_checkpoints: false,
+            ..Options::default()
+        };
+        Ring::open_options(dir, options)
     }
 
     fn put_all(&self, pairs: &[(Vec<u8>, Vec<u8>)]) {
@@ -294,8 +317,8 @@ fn insert_batch<E: Engine>(c: &mut Criterion) {
     // RingDB's commit only logs the changes and keeps them in memory; the
     // tree is built when they are folded or checkpointed. This group times
     // that too. (RingDB's checkpoint syncs even without durability, to keep
-    // the file consistent: four times today, which roadmap M1.5 brings to
-    // one. SQLite's, under `synchronous=OFF`, does not sync.)
+    // the file consistent: once. SQLite's, under `synchronous=OFF`, does
+    // not sync.)
     let mut g = c.benchmark_group("insert_10k_then_checkpoint");
     g.throughput(Throughput::Elements(n));
     g.bench_function(E::NAME, |b| {
@@ -351,7 +374,11 @@ fn commits<E: Engine>(c: &mut Criterion, durable: bool) {
 /// without it every key is still in RingDB's overlay.)
 fn preloaded<E: Engine>(cache_bytes: usize, settle: bool) -> (TempDir, E) {
     let dir = TempDir::new();
-    let db = E::open_with(&dir.0, false, cache_bytes);
+    let db = if settle {
+        E::open_with(&dir.0, false, cache_bytes)
+    } else {
+        E::open_unsettled(&dir.0, cache_bytes)
+    };
     let pairs: Vec<_> = (0..PRELOAD).map(|i| (key(i), value(i))).collect();
     for chunk in pairs.chunks(10_000) {
         db.put_all(chunk);
