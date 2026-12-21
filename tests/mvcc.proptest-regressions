@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 0e27fdcddcc8fd510b96eec14cd882416d8507b2bec41a710a237a61f8ae3fe6 # shrinks to ops = [Begin, Begin, Begin, Begin, Put(0, 0, 0), Put(271512184300860211, 14, 0), Commit(0), Put(16004911055907154984, 14, 0), Commit(481171990780394758), Commit(11312771576497928507)], durability = Full, checkpoint_bytes = 0
 cc b7a744f4f3f7d6b80f3cd824aa3794a08cc05474a70c0a740265c5e312e7016a # shrinks to ops = [Begin, Begin, Begin, Put(999018305618877897, 13, 0), Commit(0), Commit(0), Begin, Put(256493109007783877, 0, 81), Put(0, 13, 0), Commit(1570155523469363858), Checkpoint], durability = Full, checkpoint_bytes = 0
+cc 8e05dcd760b67c3ccd728ffb656ceba1c729a3f4c0017aa417c89decaff91dc6 # shrinks to ops = [Begin, Put(0, 0, 0), Commit(0), Read, Begin, Put(0, 0, 0), Commit(0), Checkpoint], durability = Full, checkpoint_bytes = 0

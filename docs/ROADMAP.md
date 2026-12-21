@@ -173,8 +173,7 @@ M2 builds on the read API, then the format changes, then the rest.
       grow without bound. On Linux: 10,000 pairs in one transaction 3.47 →
       2.11 ms, and with a checkpoint 7.32 → 4.44 ms; single-put commits,
       point reads and recent scans unchanged. The fold still copies keys
-      and values into the tree: moving them waits for the immutable overlay
-      below, once readers capture overlay and tree together.
+      and values into the tree: readers may hold the versions it folds.
 - [x] Background checkpoints on a second log segment, so commits never
       wait for one, with backpressure when checkpoints fall behind.
 
@@ -185,17 +184,39 @@ M2 builds on the read API, then the format changes, then the rest.
       instead of two new `Vec`s. Allocating and freeing those take about
       half of a hot scan. Settle this API before M2 builds on it; vector
       search needs it too.
-- [ ] An immutable overlay that read transactions hold, like RocksDB's
+- [x] An immutable overlay that read transactions hold, like RocksDB's
       memtables and "super version": a read captures the overlay and the
-      published tree once. Iterators then copy nothing under a lock (100
-      recent keys take 20.6 µs to scan), keep their root-to-leaf path from
-      leaf to leaf instead of descending again, and only write
-      transactions still hold back folds and checkpoints.
-- [ ] Point reads without locks. A `Store::get` takes about seven lock
-      operations today: registering and dropping its snapshot, the overlay,
-      the published tree, and the page cache once per level. Snapshots
-      from the item above, an atomically swapped tree, and a sharded or
-      lock-free page cache remove them.
+      published tree once, as one view, and reads it with no lock. The
+      overlay is a persistent B+tree of version chains in layers, frozen at
+      each fold; overlay reads borrow from their version, and only write
+      transactions still hold back folds and checkpoints. A read
+      transaction postpones only a log reset that would move large values
+      it may read. Folds take 4,096 transactions now that readers never
+      wait on them. On Linux, pinned to performance cores: recent-key
+      scans 19.7 → 7.8 µs, gets −11%, single-put commits without syncs
+      −15%; with a writer committing, gets 9 to 88% faster from 4 readers
+      up, scans 2 to 5 times faster, and a reader held open no longer lets
+      the overlay grow (990,000 unfolded transactions before, a few
+      thousand at most now). Slower: a checkpoint of 10,000 pairs +5%,
+      and single-put commits with the checkpoint thread, about 200,000/s
+      against 290,000 to 460,000 before (durable ones +45% in criterion):
+      the old checkpoints held the tree long enough that commits skipped
+      their folds, batching tens of thousands at once. Not done: iterators
+      keeping their root-to-leaf path from leaf to leaf.
+- [ ] Folds off the commit path: with the overlay immutable, the
+      checkpoint thread can fold (at checkpoints, and when the overlay
+      reaches `FOLD_CHANGES`), so commits never pay for one, and in large
+      batches. That would recover the commit rate above. Under heavy
+      reads, publishing a view per commit also contends with readers
+      taking it (about 165,000 commits/s with 4 readers, against 230,000
+      alone).
+- [ ] Point reads without locks. A `Store::get` took about seven lock
+      operations: registering and dropping its snapshot, the overlay, the
+      published tree, and the page cache once per level. The view from the
+      item above leaves one read lock, held for a moment, and the page
+      cache's; a sharded or lock-free page cache removes the rest. Reads
+      from pages barely scale today: 0.92 → 1.0 million gets/s from 1 to 4
+      threads with no writer.
 
 ### Large values
 
@@ -223,9 +244,10 @@ M2 builds on the read API, then the format changes, then the rest.
 
 ### Reliability
 
-- [ ] Bound memory and log growth. A reader left open holds back folds and
-      checkpoints, so the overlay, the tree's in-memory nodes and the log
-      grow without limit. Add limits that slow writers down or return an
+- [ ] Bound memory and log growth. A write transaction left open holds
+      back folds and checkpoints, so the overlay, the tree's in-memory nodes
+      and the log grow without limit; a reader left open keeps its view in
+      memory, and the log while it may read large values there. Add limits that slow writers down or return an
       error, and metrics (overlay size, log size, pinned blobs, checkpoint
       time).
 - [ ] Online backup: pin a snapshot and stream its pages to a new file.

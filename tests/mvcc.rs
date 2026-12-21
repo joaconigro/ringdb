@@ -251,23 +251,37 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                         // A commit that filled the log may have cut it.
                         let cut_at_last = store.log().retiring_cut() == Some(last);
                         let done = store.checkpoint().unwrap();
-                        let oldest = readers
-                            .iter()
-                            .map(|(_, t)| *t)
-                            .chain(writers.iter().map(|w| w.snapshot))
-                            .min();
-                        // It can run exactly when no snapshot predates the
-                        // last commit, and no open transaction has blobs in
-                        // the log that a new cut would retire. With nothing
-                        // to write, it is done at once.
+                        let oldest = writers.iter().map(|w| w.snapshot).min();
+                        // It can write the file exactly when no write
+                        // snapshot predates the last commit, and no open
+                        // transaction has blobs in the log that a new cut
+                        // would retire. Read snapshots hold nothing back.
+                        // With nothing to write, it is done at once.
                         let pins = writers.iter().any(|w| w.pins_blobs);
-                        let expect = nothing_new
+                        let can_write = nothing_new
                             || oldest.is_none_or(|t| t as u64 == last) && (cut_at_last || !pins);
-                        prop_assert_eq!(
-                            done,
-                            expect,
-                            "checkpoint runs iff nothing pins old versions"
-                        );
+                        if readers.is_empty() && writers.is_empty() {
+                            prop_assert_eq!(
+                                done,
+                                can_write,
+                                "checkpoint runs iff nothing pins old versions"
+                            );
+                        } else {
+                            // An open transaction may still read blobs in the
+                            // segment the checkpoint retires: then the file
+                            // holds the cut, and only the reset waits (and,
+                            // until it is done, the next cut).
+                            prop_assert!(!done || can_write, "checkpoint ran past a writer");
+                            if can_write && !done {
+                                let cut = store.log().retiring_cut();
+                                prop_assert!(cut.is_some(), "a reset waits");
+                                prop_assert_eq!(
+                                    Some(store.tree().pager().header().checkpoint_txn),
+                                    cut,
+                                    "only the reset waits for open transactions"
+                                );
+                            }
+                        }
                         if done {
                             prop_assert_eq!(store.unfolded_txns(), 0);
                         }
@@ -276,7 +290,7 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                 }
                 prop_assert_eq!(
                     store.open_snapshots(),
-                    readers.len() + writers.len(),
+                    writers.len(),
                     "snapshots are released"
                 );
             }

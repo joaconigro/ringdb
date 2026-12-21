@@ -8,6 +8,28 @@ cargo bench --bench compare            # everything, about 6 minutes
 cargo bench --bench compare -- scan    # groups whose name has "scan"
 ```
 
+To compare two versions, run them back to back, and:
+
+- **Build each in its own target directory**, and share criterion's
+  output directory. Cargo treats the package built from two checkouts
+  (say a `git worktree` of the old commit) as the same one: in a shared
+  target directory, the second build reuses the first's library, and
+  both runs measure the same code.
+- **Pin the runs to performance cores** on a CPU that also has efficiency
+  cores (Intel since the 12th generation, Apple silicon), or the
+  scheduler's choice of core decides the result. On the Linux machine (an
+  i9-12900K) the same scan takes 7.5 µs on a performance core and 11.1 µs
+  on an efficiency core, and unpinned runs of the same binary differed by
+  up to 2.3 times.
+
+```sh
+git worktree add ../ringdb-old <commit>
+export CRITERION_HOME=/tmp/criterion
+(cd ../ringdb-old && CARGO_TARGET_DIR=/tmp/target-old \
+  taskset -c 2,4,6,8 cargo bench --bench compare -- ringdb --save-baseline old)
+taskset -c 2,4,6,8 cargo bench --bench compare -- ringdb --baseline old
+```
+
 ## Setup
 
 - Each engine uses a file in a temporary directory and a 64 MiB cache.
@@ -87,15 +109,19 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
   each; every engine's benchmark now reads values in place where it can
   (`get_with`, and SQLite's borrowed columns). On Linux (i9-12900K, glibc,
   2026-12-21), where small allocations are cheap, that made scans of
-  100-byte values 11% slower (6.2 → 7.0 µs) and 1 MiB gets 6% faster;
-  with 1,000-byte values a scan takes 16.5 µs borrowed against 26.2 µs
-  copied. Not yet measured on the macOS machine.
-- **Scans of recent commits cost about twice as much.** Before the
-  checkpoint, the 100,000 keys of ten large transactions are all in the
-  overlay (a fold needs 256 transactions). Overlay entries sit behind its
-  lock, so each chunk copies its slice of them, however few the iterator
-  takes. Slices used to be 256 keys: 56 µs per 100 keys. They now start
-  at 16 and double, so 100 keys copy 112 overlay entries: 20.6 µs.
+  100-byte values 16% slower (6.05 → 7.01 µs, pinned to performance cores)
+  and 1 MiB gets 6% faster; with 1,000-byte values a scan takes 16.5 µs
+  borrowed against 26.2 µs copied. Not yet measured on the macOS
+  machine.
+- **Scans of recent commits cost about twice as much.** With
+  checkpoints run by the committing thread, the ten large transactions
+  that preload the 100,000 keys leave the last 20,000 keys in the overlay
+  and the rest in a tree written by checkpoints but not settled. Overlay
+  entries used to sit behind its lock, so each chunk copied its slice of
+  them: 56 µs per 100 keys with 256-key slices, 20.6 µs with slices that
+  start at 16 and double. Since M1.5 (immutable overlay) scans read the
+  overlay in place, without a lock: on Linux, pinned, 19.7 → 7.8 µs, about
+  what a scan of the settled tree takes.
 - **Large values pay for checkpoints and page-sized I/O.** Every 4 MiB of
   log (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
   values into pages and syncs. With 1 MiB puts that is a checkpoint every
@@ -111,6 +137,31 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
   read calls. One call for the whole value takes 61 µs, 69 µs with its
   checksum, against redb's 99 µs.
 
+- **Readers no longer wait on writers (M1.5, immutable overlay).** A
+  transaction reads the view it took when it began, with no lock.
+  Measured on Linux on 2026-12-21, pinned to the 16 performance-core
+  threads, with one thread committing single puts (no syncs) into 100,000
+  keys while readers run for 3 s; old → new:
+
+  | Readers | Gets/s | Scans of 100/s | Commits/s, gets running |
+  | --- | --- | --- | --- |
+  | 1 | 0.78 → 0.95 M | | 459 → 198 k |
+  | 4 | 1.68 → 2.42 M | 0.13 → 0.28 M | 338 → 188 k |
+  | 8 | 1.62 → 3.04 M | 0.21 → 0.44 M | 247 → 132 k |
+  | 4, plus one reader held open | 1.71 → 2.58 M | 0.08 → 0.32 M | 255 → 173 k |
+
+  The reader held open made the old overlay grow to 760,000 unfolded
+  transactions in 3 s; it no longer holds folds back. Commits are slower
+  with the checkpoint thread: the old checkpoints held the tree long
+  enough that commits skipped their folds, folding tens of thousands of
+  transactions at once at the next checkpoint, which costs far less per
+  commit. Without the thread (or without checkpoints) commits got 20 to
+  140% faster, as folds now take 4,096 transactions instead of 256. In
+  the single-threaded criterion groups (pinned, back to back): recent-key
+  scans 19.7 → 7.8 µs, gets −11%, single-put commits without syncs −15%,
+  scans −3%; a checkpoint of 10,000 pairs +5%, and single-put durable
+  commits +45% (3.1 → 4.5 µs on `/tmp`), the batching effect above in a
+  benchmark whose database keeps growing. 1 MiB values moved by 2 to 3%.
 - **A thread of its own costs single-threaded bulk inserts about 10%.**
   Measured on Linux on 2026-12-21: inserting 10,000 pairs in one
   transaction went from 2.05 to 2.28 ms with the checkpoint thread, which

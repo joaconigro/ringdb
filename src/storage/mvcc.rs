@@ -1,5 +1,6 @@
 //! Multi-version concurrency control: the in-memory version overlay and the
-//! registry of open snapshots. [`crate::storage::store`] does the locking.
+//! registry of open write snapshots. [`crate::storage::store`] publishes
+//! them.
 //!
 //! # Model
 //!
@@ -7,276 +8,546 @@
 //! sees exactly the transactions numbered `≤ S`.
 //!
 //! The tree holds the state as of some fold point `F`. Every transaction
-//! after it lives in the overlay ([`Versions`]) as versions tagged with their
-//! number. A read at snapshot `S` takes the newest overlay version `≤ S` and
-//! falls back to the tree when there is none.
+//! after it lives in the overlay ([`Overlay`]) as versions tagged with
+//! their number. A read at snapshot `S` takes the newest overlay version
+//! `≤ S` and falls back to the tree when there is none.
 //!
-//! That fallback is correct as long as `F ≤ S` for every open snapshot: the
-//! tree then holds no change a reader must not see, and every change between
-//! `F` and `S` is still in the overlay. So versions are **folded** into the
-//! tree only up to the oldest open snapshot ([`Snapshots::oldest`]).
+//! # Immutable overlay
+//!
+//! The overlay never changes once built: a commit makes a new one that
+//! shares everything it did not change ([`crate::storage::pmap`]). The
+//! store publishes the tree and the overlay together, and a reader takes
+//! the pair once and reads it with no lock, however long it stays open: a
+//! fold publishes a new pair and leaves the reader's alone. So readers
+//! never hold back folds.
+//!
+//! The overlay is a few **layers**, newest first. Commits go to the first,
+//! the active layer. A fold freezes it (an empty layer takes its place) and
+//! moves the frozen layers' versions into the tree, while commits go on in
+//! the new active layer; it then trims the frozen layers of what it moved.
+//! Layers hold disjoint ranges of transactions, so the first layer with a
+//! version of a key at or before a snapshot decides it.
 //!
 //! # Conflicts
 //!
-//! A writer works on a snapshot `S`, and its fold point is `≤ S`, so every
-//! transaction committed after `S` is still in the overlay. At commit, a key
-//! it wrote with an overlay version newer than `S` means a concurrent
-//! transaction wrote it first: a write-write conflict. The first committer
-//! wins. This is snapshot isolation.
+//! A writer works on a snapshot `S`, and folds stop at the oldest writer's
+//! snapshot ([`Snapshots::oldest`]), so every transaction committed after
+//! `S` is still in the overlay. At commit, a key it wrote with an overlay
+//! version newer than `S` means a concurrent transaction wrote it first: a
+//! write-write conflict. The first committer wins. This is snapshot
+//! isolation.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
+use crate::error::Result;
 use crate::storage::blob::Data;
+use crate::storage::bytes::{Bytes, Entry, Holder, Owner, Part, Slot};
 use crate::storage::log::Change;
+use crate::storage::pmap::{Cursor, Keyed, PMap};
 
 type Key = Vec<u8>;
-/// Large values are blobs in the log, so the overlay holds only a handle.
-type Val = Data;
 
-/// One key's versions, oldest first: `(txn, value or None for delete)`.
-/// Most keys have one, which needs no allocation of its own.
-#[derive(Debug)]
-enum Chain {
-    One(u64, Option<Val>),
-    Many(VecDeque<(u64, Option<Val>)>),
+/// Frozen layers beyond which a fold merges them into one.
+const MAX_FROZEN: usize = 4;
+
+/// One committed version of a key: its value at transaction `txn` (`None`
+/// for a delete), and the key's older versions in the same layer, newest
+/// first.
+pub struct Version {
+    key: Key,
+    txn: u64,
+    value: Option<Data>,
+    older: Option<Arc<Version>>,
 }
 
-impl Chain {
-    fn push(&mut self, txn: u64, value: Option<Val>) {
-        match self {
-            Chain::One(..) => {
-                let Chain::One(t, v) = std::mem::replace(self, Chain::Many(VecDeque::new())) else {
-                    unreachable!("matched above")
-                };
-                *self = Chain::Many(VecDeque::from([(t, v), (txn, value)]));
+impl Version {
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub fn txn(&self) -> u64 {
+        self.txn
+    }
+
+    pub fn value(&self) -> Option<&Data> {
+        self.value.as_ref()
+    }
+
+    /// The newest version at or before `snapshot`, this one or an older.
+    pub fn at(self: &Arc<Self>, snapshot: u64) -> Option<&Arc<Version>> {
+        let mut v = self;
+        while v.txn > snapshot {
+            v = v.older.as_ref()?;
+        }
+        Some(v)
+    }
+
+    /// The value's bytes, borrowed from this version if it holds them,
+    /// read from the log if it is a blob, or `None` for a delete.
+    pub fn bytes(self: &Arc<Self>) -> Result<Option<Bytes>> {
+        Ok(match &self.value {
+            None => None,
+            Some(Data::Inline(_)) => Some(Bytes {
+                owner: Owner::Shared(self.clone()),
+                slot: Slot::Item {
+                    item: 0,
+                    part: Part::Value,
+                },
+            }),
+            Some(Data::Blob(b)) => Some(Bytes::from(b.to_vec()?)),
+        })
+    }
+
+    /// The key, borrowed from this version.
+    pub fn key_bytes(self: &Arc<Self>) -> Bytes {
+        Bytes {
+            owner: Owner::Shared(self.clone()),
+            slot: Slot::Item {
+                item: 0,
+                part: Part::Key,
+            },
+        }
+    }
+
+    /// The key and the value as an [`Entry`], or `None` for a delete. An
+    /// inline value is borrowed, with the key, from this version.
+    pub fn entry(self: &Arc<Self>) -> Result<Option<Entry>> {
+        Ok(match &self.value {
+            None => None,
+            Some(Data::Inline(_)) => Some(Entry {
+                owner: Owner::Shared(self.clone()),
+                key: Slot::Item {
+                    item: 0,
+                    part: Part::Key,
+                },
+                value: Slot::Item {
+                    item: 0,
+                    part: Part::Value,
+                },
+            }),
+            Some(Data::Blob(b)) => Some(Entry::new(self.key_bytes(), Bytes::from(b.to_vec()?))),
+        })
+    }
+
+    /// How many versions the chain from this one holds.
+    fn chain_len(&self) -> usize {
+        let mut n = 1;
+        let mut v = self;
+        while let Some(older) = &v.older {
+            n += 1;
+            v = older;
+        }
+        n
+    }
+}
+
+impl Keyed for Version {
+    fn key(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+impl Holder for Version {
+    fn bytes(&self, slot: &Slot) -> &[u8] {
+        match (slot, &self.value) {
+            (
+                Slot::Item {
+                    part: Part::Key, ..
+                },
+                _,
+            ) => &self.key,
+            (
+                Slot::Item {
+                    part: Part::Value, ..
+                },
+                Some(Data::Inline(v)),
+            ) => v,
+            _ => unreachable!("a version lends its key and its inline value"),
+        }
+    }
+}
+
+impl Drop for Version {
+    /// Drops a long chain without recursing once per version.
+    fn drop(&mut self) {
+        let mut older = self.older.take();
+        while let Some(v) = older {
+            match Arc::try_unwrap(v) {
+                Ok(mut v) => older = v.older.take(),
+                Err(_) => break, // shared: someone else drops the rest
             }
-            Chain::Many(versions) => versions.push_back((txn, value)),
-        }
-    }
-
-    fn newest_txn(&self) -> u64 {
-        match self {
-            Chain::One(t, _) => *t,
-            Chain::Many(versions) => versions.back().expect("never empty").0,
-        }
-    }
-
-    /// The newest version at or before `snapshot`.
-    fn at(&self, snapshot: u64) -> Option<&Option<Val>> {
-        match self {
-            Chain::One(t, v) => (*t <= snapshot).then_some(v),
-            Chain::Many(versions) => versions
-                .iter()
-                .rev()
-                .find(|(t, _)| *t <= snapshot)
-                .map(|(_, v)| v),
-        }
-    }
-
-    /// Removes the versions at or before `through`, moving their values to
-    /// `out`. Returns true if none is left.
-    fn drop_through(&mut self, through: u64, out: &mut Vec<Option<Val>>) -> bool {
-        match self {
-            Chain::One(t, v) => {
-                if *t <= through {
-                    out.push(v.take());
-                    true
-                } else {
-                    false
-                }
-            }
-            Chain::Many(versions) => {
-                while versions.front().is_some_and(|(t, _)| *t <= through) {
-                    out.push(versions.pop_front().expect("checked").1);
-                }
-                versions.is_empty()
-            }
         }
     }
 }
 
-/// Committed versions not yet folded into the tree.
-#[derive(Debug, Default)]
-pub struct Versions {
-    by_key: BTreeMap<Key, Chain>,
-    /// Each transaction in the overlay, oldest first, with how many keys it
-    /// wrote.
-    by_txn: VecDeque<(u64, usize)>,
-    /// Versions in the overlay: the sum of the counts in `by_txn`.
-    changes: usize,
+type Layer = PMap<Version>;
+
+/// Committed versions not yet folded into the tree: see the module
+/// documentation. Cloning it is cheap, and a clone never changes.
+#[derive(Clone, Default)]
+pub struct Overlay {
+    /// Newest first. The first is the active layer; it may be empty.
+    layers: Vec<Layer>,
+    /// Versions in the active layer, and in the frozen ones.
+    active_changes: usize,
+    frozen_changes: usize,
 }
 
-/// What [`Versions::drain_through`] removed, to be freed once the lock is
-/// released.
-pub struct Drained {
-    _map: BTreeMap<Key, Chain>,
-    _values: Vec<Option<Val>>,
+impl std::fmt::Debug for Overlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Overlay")
+            .field("layers", &self.layers.len())
+            .field("changes", &self.change_count())
+            .finish()
+    }
 }
 
-impl Versions {
-    /// Adds the changes of transaction `txn`, which must be newer than every
-    /// transaction already added. The changes must be sorted by key, with
-    /// no key twice, as a transaction's write set is. Their keys and values
-    /// move into the overlay.
-    pub fn insert(&mut self, txn: u64, changes: Vec<Change>) {
-        debug_assert!(self.by_txn.back().is_none_or(|(t, _)| *t < txn));
+impl Overlay {
+    fn active(&self) -> Option<&Layer> {
+        self.layers.first()
+    }
+
+    /// The overlay with the changes of transaction `txn` added. `txn` must
+    /// be newer than every transaction already added, and the changes
+    /// sorted by key with no key twice, as a transaction's write set is.
+    /// Their keys and values move into the overlay.
+    pub fn insert(&self, txn: u64, changes: Vec<Change>) -> Overlay {
         debug_assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
         let n = changes.len();
-        if self.by_key.is_empty() {
-            // Sorted input: the map is built in one pass.
-            self.by_key = changes
-                .into_iter()
-                .map(|(k, v)| (k, Chain::One(txn, v)))
-                .collect();
-        } else if n >= self.by_key.len() / 8 {
-            // Large next to the overlay: merge the two sorted sequences and
-            // build the map again, rather than insert key by key.
-            let old = std::mem::take(&mut self.by_key);
-            let mut merged = Vec::with_capacity(old.len() + n);
-            let mut new = changes.into_iter().peekable();
-            for (key, mut chain) in old {
-                while let Some((k, v)) = new.next_if(|(k, _)| k < &key) {
-                    merged.push((k, Chain::One(txn, v)));
+        let make = |older: Option<&Arc<Version>>, (key, value): Change| {
+            debug_assert!(older.is_none_or(|o| o.txn < txn));
+            Arc::new(Version {
+                key,
+                txn,
+                value,
+                older: older.cloned(),
+            })
+        };
+        let active = self.active().cloned().unwrap_or_default();
+        let active = if n >= active.len() / 8 && !active.is_empty() {
+            // Large next to the layer: merge the two sorted sequences and
+            // build the layer again, rather than copy a path per key.
+            let mut merged = Vec::with_capacity(active.len() + n);
+            let mut old = active.items().peekable();
+            for change in changes {
+                while let Some(v) = old.next_if(|v| v.key < change.0) {
+                    merged.push(v);
                 }
-                if let Some((_, v)) = new.next_if(|(k, _)| k == &key) {
-                    chain.push(txn, v);
-                }
-                merged.push((key, chain));
+                let existing = old.next_if(|v| v.key == change.0);
+                merged.push(make(existing.as_ref(), change));
             }
-            merged.extend(new.map(|(k, v)| (k, Chain::One(txn, v))));
-            self.by_key = merged.into_iter().collect();
+            merged.extend(old);
+            Layer::from_sorted(merged)
         } else {
-            for (key, value) in changes {
-                match self.by_key.get_mut(&key) {
-                    Some(chain) => chain.push(txn, value),
-                    None => {
-                        self.by_key.insert(key, Chain::One(txn, value));
-                    }
-                }
-            }
+            active.upsert(changes, |(k, _)| k, make)
+        };
+        let mut layers = self.layers.clone();
+        match layers.first_mut() {
+            Some(first) => *first = active,
+            None => layers.push(active),
         }
-        self.by_txn.push_back((txn, n));
-        self.changes += n;
+        Overlay {
+            layers,
+            active_changes: self.active_changes + n,
+            frozen_changes: self.frozen_changes,
+        }
+    }
+
+    /// The version that decides `key` at `snapshot` (possibly a delete),
+    /// or `None` if the tree does.
+    pub fn read(&self, key: &[u8], snapshot: u64) -> Option<&Arc<Version>> {
+        self.layers
+            .iter()
+            .find_map(|layer| layer.get(key)?.at(snapshot))
     }
 
     /// The number of the newest transaction that wrote `key`, if it is in
     /// the overlay.
     pub fn newest_txn(&self, key: &[u8]) -> Option<u64> {
-        self.by_key.get(key).map(Chain::newest_txn)
-    }
-
-    /// The value of `key` at `snapshot`: `Some(Some(v))` or `Some(None)` (a
-    /// delete) if the overlay decides it, `None` if the tree does.
-    pub fn read(&self, key: &[u8], snapshot: u64) -> Option<Option<Val>> {
-        self.by_key.get(key)?.at(snapshot).cloned()
-    }
-
-    /// The newest version visible at `snapshot` of up to `limit` keys within
-    /// the bounds, in key order (`None` for a delete). The flag is true if
-    /// the limit cut the result short, so more keys may follow the last.
-    pub fn range(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-        limit: usize,
-    ) -> (Vec<(Key, Option<Val>)>, bool) {
-        self.range_dir(start, end, snapshot, limit, false)
-    }
-
-    /// Like [`Versions::range`], but in descending key order: a cut-short
-    /// result only covers keys from its last (smallest) one up.
-    pub fn range_rev(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-        limit: usize,
-    ) -> (Vec<(Key, Option<Val>)>, bool) {
-        self.range_dir(start, end, snapshot, limit, true)
-    }
-
-    fn range_dir(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-        limit: usize,
-        rev: bool,
-    ) -> (Vec<(Key, Option<Val>)>, bool) {
-        if crate::storage::is_empty_range(start, end) {
-            return (Vec::new(), false);
-        }
-        let keys = self.by_key.range::<[u8], _>((start, end));
-        let keys: Box<dyn Iterator<Item = _>> = if rev {
-            Box::new(keys.rev())
-        } else {
-            Box::new(keys)
-        };
-        let out: Vec<_> = keys
-            .filter_map(|(k, chain)| Some((k.clone(), chain.at(snapshot)?.clone())))
-            .take(limit)
-            .collect();
-        let truncated = out.len() == limit;
-        (out, truncated)
-    }
-
-    /// The state of every key the transactions `≤ through` wrote, as of
-    /// `through`, sorted by key: what applying them to the tree in order
-    /// would leave. Leaves them in place: [`Versions::drain_through`]
-    /// removes them once the tree that holds them is published.
-    pub fn collect_through(&self, through: u64) -> Vec<Change> {
-        if self.by_txn.front().is_none_or(|(t, _)| *t > through) {
-            return Vec::new();
-        }
-        self.by_key
+        self.layers
             .iter()
-            .filter_map(|(k, chain)| Some((k.clone(), chain.at(through)?.clone())))
-            .collect()
+            .find_map(|layer| layer.get(key))
+            .map(|v| v.txn)
     }
 
-    /// Removes every version from transactions `≤ through`. Returns them, to
-    /// be dropped once the lock is released.
-    pub fn drain_through(&mut self, through: u64) -> Drained {
-        let mut drained = Drained {
-            _map: BTreeMap::new(),
-            _values: Vec::new(),
-        };
-        while let Some(&(txn, n)) = self.by_txn.front() {
-            if txn > through {
-                break;
+    /// The versions that decide the keys within the bounds at `snapshot`,
+    /// in key order (descending if `rev`).
+    pub fn cursor(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+        rev: bool,
+    ) -> OverlayCursor {
+        OverlayCursor::new(&self.layers, start, end, snapshot, rev)
+    }
+
+    /// The overlay with its active layer frozen, and an empty one in front.
+    pub fn freeze(&self) -> Overlay {
+        if self.active().is_none_or(PMap::is_empty) {
+            return self.clone();
+        }
+        let mut layers = Vec::with_capacity(self.layers.len() + 1);
+        layers.push(Layer::default());
+        layers.extend(self.layers.iter().cloned());
+        Overlay {
+            layers,
+            active_changes: 0,
+            frozen_changes: self.frozen_changes + self.active_changes,
+        }
+    }
+
+    /// The state, as of `through`, of every key the frozen layers' versions
+    /// after `after` wrote, sorted by key: what applying them to the tree
+    /// in order would leave.
+    pub fn collect_frozen(&self, after: u64, through: u64) -> Vec<Change> {
+        let frozen = self.layers.get(1..).unwrap_or_default();
+        let mut cursor =
+            OverlayCursor::new(frozen, Bound::Unbounded, Bound::Unbounded, through, false);
+        let mut out = Vec::new();
+        while let Some(v) = cursor.next_version() {
+            if v.txn > after {
+                out.push((v.key.clone(), v.value.clone()));
             }
-            self.by_txn.pop_front();
-            self.changes -= n;
         }
-        if self.by_txn.is_empty() {
-            // Every version goes: take the map whole.
-            drained._map = std::mem::take(&mut self.by_key);
-        } else {
-            let values = &mut drained._values;
-            self.by_key
-                .retain(|_, chain| !chain.drop_through(through, values));
-        }
-        drained
+        out
     }
 
-    /// Transactions in the overlay.
-    pub fn txn_count(&self) -> usize {
-        self.by_txn.len()
+    /// The frozen layers without the versions `≤ through`, merged into one
+    /// if there are many. Builds new layers, so the overlay is unchanged.
+    pub fn trim_frozen(&self, through: u64) -> Frozen {
+        let mut layers = Vec::new();
+        let mut changes = 0;
+        for layer in self.layers.get(1..).unwrap_or_default() {
+            let mut trimmed = Vec::with_capacity(layer.len());
+            let mut changed = false;
+            for head in layer.items() {
+                match trim_chain(&head, through) {
+                    Some(kept) => {
+                        changed |= !Arc::ptr_eq(&kept, &head);
+                        changes += kept.chain_len();
+                        trimmed.push(kept);
+                    }
+                    None => changed = true,
+                }
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            layers.push(if changed {
+                Layer::from_sorted(trimmed)
+            } else {
+                layer.clone()
+            });
+        }
+        if layers.len() > MAX_FROZEN {
+            layers = vec![merge_layers(&layers)];
+        }
+        Frozen { layers, changes }
     }
 
-    /// Versions in the overlay, over all its transactions.
+    /// The overlay with its frozen layers replaced by `frozen`, which must
+    /// come from [`Overlay::trim_frozen`] of an overlay whose frozen layers
+    /// are this one's: only the active layer changes between the two.
+    pub fn with_frozen(&self, frozen: Frozen) -> Overlay {
+        let mut layers = Vec::with_capacity(frozen.layers.len() + 1);
+        layers.push(self.active().cloned().unwrap_or_default());
+        layers.extend(frozen.layers);
+        Overlay {
+            layers,
+            active_changes: self.active_changes,
+            frozen_changes: frozen.changes,
+        }
+    }
+
+    /// Versions in the overlay.
     pub fn change_count(&self) -> usize {
-        self.changes
+        self.active_changes + self.frozen_changes
+    }
+
+    /// Layers, counting the active one.
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_txn.is_empty()
+        self.change_count() == 0
     }
 }
 
-/// The numbers of the open snapshots, with how many are open at each.
+/// Frozen layers trimmed by a fold: see [`Overlay::trim_frozen`].
+pub struct Frozen {
+    layers: Vec<Layer>,
+    changes: usize,
+}
+
+/// The chain from `head` without its versions `≤ through`: `head` itself
+/// if it has none, `None` if every version is.
+fn trim_chain(head: &Arc<Version>, through: u64) -> Option<Arc<Version>> {
+    if head.txn <= through {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut v = Some(head);
+    while let Some(version) = v.filter(|v| v.txn > through) {
+        kept.push(version);
+        v = version.older.as_ref();
+    }
+    if v.is_none() {
+        return Some(head.clone()); // nothing to drop
+    }
+    // Rebuild the newer part, oldest first.
+    let mut older = None;
+    for version in kept.into_iter().rev() {
+        older = Some(Arc::new(Version {
+            key: version.key.clone(),
+            txn: version.txn,
+            value: version.value.clone(),
+            older,
+        }));
+    }
+    older
+}
+
+/// One layer holding the versions of `layers` (newest first), whose
+/// transactions are disjoint ranges.
+fn merge_layers(layers: &[Layer]) -> Layer {
+    let mut by_key: BTreeMap<Key, Vec<Arc<Version>>> = BTreeMap::new();
+    for layer in layers {
+        for head in layer.items() {
+            by_key.entry(head.key.clone()).or_default().push(head);
+        }
+    }
+    let heads = by_key
+        .into_values()
+        .map(|heads| {
+            // Newest layer first: append each older chain under the newer.
+            let mut heads = heads.into_iter().rev();
+            let mut chain = heads.next().expect("at least one");
+            for newer in heads {
+                let mut versions = Vec::new();
+                let mut v = Some(&newer);
+                while let Some(version) = v {
+                    versions.push(version);
+                    v = version.older.as_ref();
+                }
+                for version in versions.into_iter().rev() {
+                    chain = Arc::new(Version {
+                        key: version.key.clone(),
+                        txn: version.txn,
+                        value: version.value.clone(),
+                        older: Some(chain),
+                    });
+                }
+            }
+            chain
+        })
+        .collect();
+    Layer::from_sorted(heads)
+}
+
+/// The versions that decide keys at a snapshot, across layers, in key
+/// order: see [`Overlay::cursor`]. Keys whose versions are all newer than
+/// the snapshot are skipped: the tree decides them. It holds the layers'
+/// nodes it is on, so it needs no lock.
+pub struct OverlayCursor {
+    cursors: Vec<Cursor<Version>>,
+    snapshot: u64,
+    rev: bool,
+    /// The next deciding version, found ahead of time.
+    ready: Option<Arc<Version>>,
+}
+
+impl OverlayCursor {
+    fn new(
+        layers: &[Layer],
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+        rev: bool,
+    ) -> Self {
+        let cursors = if crate::storage::is_empty_range(start, end) {
+            Vec::new()
+        } else {
+            layers
+                .iter()
+                .filter(|l| !l.is_empty())
+                .map(|l| Cursor::new(l, start, end, rev))
+                .collect()
+        };
+        let mut cursor = OverlayCursor {
+            cursors,
+            snapshot,
+            rev,
+            ready: None,
+        };
+        cursor.fill();
+        cursor
+    }
+
+    /// An empty cursor.
+    pub fn empty() -> Self {
+        OverlayCursor {
+            cursors: Vec::new(),
+            snapshot: 0,
+            rev: false,
+            ready: None,
+        }
+    }
+
+    /// Finds the next key some layer decides at the snapshot.
+    fn fill(&mut self) {
+        if let [cursor] = self.cursors.as_mut_slice() {
+            // One layer, the usual case: its chains decide alone.
+            while self.ready.is_none() {
+                let Some(v) = cursor.peek() else { return };
+                self.ready = v.at(self.snapshot).cloned();
+                cursor.advance();
+            }
+            return;
+        }
+        while self.ready.is_none() {
+            // The next key over all layers.
+            let rev = self.rev;
+            let Some(next) = self
+                .cursors
+                .iter()
+                .filter_map(Cursor::peek)
+                .reduce(|a, b| if (b.key < a.key) != rev { b } else { a })
+                .cloned()
+            else {
+                return;
+            };
+            // Layers are newest first: the first with a version at or before
+            // the snapshot decides.
+            for cursor in &mut self.cursors {
+                if let Some(v) = cursor.peek().filter(|v| v.key == next.key) {
+                    if self.ready.is_none() {
+                        self.ready = v.at(self.snapshot).cloned();
+                    }
+                    cursor.advance();
+                }
+            }
+        }
+    }
+
+    /// The key of the next deciding version.
+    pub fn peek_key(&self) -> Option<&[u8]> {
+        self.ready.as_ref().map(|v| v.key.as_slice())
+    }
+
+    /// Takes the next deciding version, which may be a delete.
+    pub fn next_version(&mut self) -> Option<Arc<Version>> {
+        let v = self.ready.take()?;
+        self.fill();
+        Some(v)
+    }
+}
+
+/// The numbers of the open write snapshots, with how many are open at
+/// each.
 #[derive(Debug, Default)]
 pub struct Snapshots {
     open: BTreeMap<u64, usize>,
@@ -322,133 +593,155 @@ mod tests {
         (k.as_bytes().to_vec(), None)
     }
 
+    fn read(o: &Overlay, key: &str, snapshot: u64) -> Option<Option<Data>> {
+        o.read(key.as_bytes(), snapshot).map(|v| v.value.clone())
+    }
+
+    fn scan(o: &Overlay, snapshot: u64, rev: bool) -> Vec<(Key, Option<Data>)> {
+        let mut c = o.cursor(Bound::Unbounded, Bound::Unbounded, snapshot, rev);
+        std::iter::from_fn(|| c.next_version())
+            .map(|v| (v.key.clone(), v.value.clone()))
+            .collect()
+    }
+
     #[test]
     fn reads_the_newest_version_at_or_before_the_snapshot() {
-        let mut v = Versions::default();
-        v.insert(5, vec![put("a", "5")]);
-        v.insert(7, vec![del("a"), put("b", "7")]);
-        v.insert(9, vec![put("a", "9")]);
-        assert_eq!(
-            v.read(b"a", 4),
-            None,
-            "older than the overlay: the tree decides"
-        );
-        assert_eq!(v.read(b"a", 5), Some(Some(d("5"))));
-        assert_eq!(v.read(b"a", 8), Some(None), "deleted at 7");
-        assert_eq!(v.read(b"a", 100), Some(Some(d("9"))));
-        assert_eq!(v.read(b"zz", 100), None);
-        assert_eq!(v.newest_txn(b"a"), Some(9));
-        assert_eq!(v.newest_txn(b"b"), Some(7));
+        let o = Overlay::default()
+            .insert(5, vec![put("a", "5")])
+            .insert(7, vec![del("a"), put("b", "7")])
+            .insert(9, vec![put("a", "9")]);
+        assert_eq!(read(&o, "a", 4), None, "older than the overlay");
+        assert_eq!(read(&o, "a", 5), Some(Some(d("5"))));
+        assert_eq!(read(&o, "a", 8), Some(None), "deleted at 7");
+        assert_eq!(read(&o, "a", 100), Some(Some(d("9"))));
+        assert_eq!(read(&o, "zz", 100), None);
+        assert_eq!(o.newest_txn(b"a"), Some(9));
+        assert_eq!(o.newest_txn(b"b"), Some(7));
+        assert_eq!(o.change_count(), 4);
 
-        let at = |s| v.range(Bound::Unbounded, Bound::Unbounded, s, usize::MAX).0;
-        assert_eq!(at(4), vec![]);
-        assert_eq!(
-            at(7),
-            vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(d("7")))]
-        );
-        // The limit counts visible keys only, and reports truncation.
-        let (first, more) = v.range(Bound::Unbounded, Bound::Unbounded, 7, 1);
-        assert_eq!((first, more), (vec![(b"a".to_vec(), None)], true));
-        let (rest, more) = v.range(Bound::Excluded(b"a"), Bound::Unbounded, 7, 1);
-        assert_eq!(rest, vec![(b"b".to_vec(), Some(d("7")))]);
-        assert!(more, "may be a false positive, never a false negative");
-        assert_eq!(
-            v.range(Bound::Excluded(b"b"), Bound::Unbounded, 7, 1),
-            (vec![], false)
-        );
+        assert_eq!(scan(&o, 4, false), vec![]);
+        let at7 = vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(d("7")))];
+        assert_eq!(scan(&o, 7, false), at7);
+        let mut rev = at7;
+        rev.reverse();
+        assert_eq!(scan(&o, 7, true), rev);
         // Bounds that BTreeMap::range would panic on.
         for (a, b) in [
             (Bound::Included(&b"b"[..]), Bound::Excluded(&b"a"[..])),
             (Bound::Excluded(&b"a"[..]), Bound::Excluded(&b"a"[..])),
         ] {
-            assert_eq!(v.range(a, b, 100, usize::MAX), (vec![], false));
+            assert!(o.cursor(a, b, 100, false).next_version().is_none());
         }
     }
 
     #[test]
-    fn collects_each_key_as_of_the_fold_point() {
-        let mut v = Versions::default();
-        v.insert(1, vec![put("a", "1"), put("b", "1")]);
-        v.insert(2, vec![put("a", "2")]);
-        v.insert(3, vec![del("b"), put("c", "3")]);
-        // The state as of 2, sorted by key, one change per key.
-        assert_eq!(v.collect_through(2), vec![put("a", "2"), put("b", "1")]);
-        assert_eq!(v.txn_count(), 3, "collecting removes nothing");
-        assert_eq!(v.collect_through(0), vec![]);
+    fn an_overlay_never_changes_once_built() {
+        let a = Overlay::default().insert(1, vec![put("k", "1")]);
+        let b = a.insert(2, vec![put("k", "2"), put("x", "2")]);
+        let c = b.freeze().insert(3, vec![del("k")]);
+        assert_eq!(read(&a, "k", 9), Some(Some(d("1"))));
+        assert_eq!(read(&a, "x", 9), None);
+        assert_eq!(read(&b, "k", 9), Some(Some(d("2"))));
+        assert_eq!(read(&c, "k", 9), Some(None));
         assert_eq!(
-            v.collect_through(9),
-            vec![put("a", "2"), del("b"), put("c", "3")]
+            read(&c, "k", 2),
+            Some(Some(d("2"))),
+            "from the frozen layer"
         );
     }
 
     #[test]
-    fn drains_through_the_fold_point() {
-        let mut v = Versions::default();
-        v.insert(1, vec![put("a", "1")]);
-        v.insert(2, vec![put("a", "2"), put("b", "2")]);
-        v.insert(3, vec![del("a")]);
-        assert_eq!(v.change_count(), 4);
-        drop(v.drain_through(2));
-        assert_eq!((v.txn_count(), v.change_count()), (1, 1));
-        assert_eq!(v.read(b"a", 2), None, "folded: the tree decides now");
-        assert_eq!(v.read(b"a", 3), Some(None));
-        assert_eq!(v.read(b"b", 3), None);
-        drop(v.drain_through(10));
-        assert!(v.is_empty());
-        assert_eq!(v.change_count(), 0);
-        assert_eq!(v.read(b"a", 10), None);
+    fn layers_decide_newest_first() {
+        let o = Overlay::default()
+            .insert(1, vec![put("a", "1"), put("b", "1")])
+            .freeze()
+            .insert(2, vec![put("a", "2")])
+            .freeze()
+            .insert(3, vec![del("b"), put("c", "3")]);
+        assert_eq!(o.layer_count(), 3);
+        assert_eq!(
+            scan(&o, 2, false),
+            vec![(b"a".to_vec(), Some(d("2"))), (b"b".to_vec(), Some(d("1")))]
+        );
+        assert_eq!(
+            scan(&o, 3, false),
+            vec![
+                (b"a".to_vec(), Some(d("2"))),
+                (b"b".to_vec(), None),
+                (b"c".to_vec(), Some(d("3")))
+            ]
+        );
+        assert_eq!(o.newest_txn(b"b"), Some(3));
     }
 
     #[test]
-    fn large_and_small_inserts_agree() {
-        // An insert into an empty overlay, a large one merged in, and a
-        // small one key by key must all land the same way.
-        let keys = |r: std::ops::Range<u32>| -> Vec<Change> {
-            r.map(|i| put(&format!("k{i:04}"), &i.to_string()))
+    fn folds_collect_and_trim_the_frozen_layers() {
+        let o = Overlay::default()
+            .insert(1, vec![put("a", "1"), put("b", "1")])
+            .insert(2, vec![put("a", "2")])
+            .insert(3, vec![del("b"), put("c", "3")])
+            .freeze()
+            .insert(4, vec![put("a", "4")]);
+        // The state as of 2, sorted by key, one change per key; the active
+        // layer is not collected.
+        assert_eq!(o.collect_frozen(0, 2), vec![put("a", "2"), put("b", "1")]);
+        assert_eq!(o.collect_frozen(1, 2), vec![put("a", "2")]);
+        assert_eq!(o.collect_frozen(0, 9).len(), 3);
+
+        let trimmed = o.with_frozen(o.trim_frozen(2));
+        // `b` keeps its delete at 3, `c` its put; `a` moved to the tree,
+        // apart from the active layer's version.
+        assert_eq!(read(&trimmed, "a", 3), None, "the tree decides");
+        assert_eq!(read(&trimmed, "a", 4), Some(Some(d("4"))));
+        assert_eq!(read(&trimmed, "b", 3), Some(None));
+        assert_eq!(read(&trimmed, "b", 2), None, "trimmed");
+        assert_eq!(trimmed.change_count(), 3);
+        // The original is unchanged.
+        assert_eq!(read(&o, "a", 2), Some(Some(d("2"))));
+
+        let empty = o.with_frozen(o.trim_frozen(3));
+        assert_eq!(empty.layer_count(), 1, "only the active layer is left");
+        assert_eq!(empty.change_count(), 1);
+    }
+
+    #[test]
+    fn many_frozen_layers_merge_into_one() {
+        let mut o = Overlay::default();
+        for txn in 1..=10 {
+            o = o.insert(txn, vec![put("k", &txn.to_string())]).freeze();
+        }
+        o = o.with_frozen(o.trim_frozen(3));
+        assert_eq!(o.layer_count(), 2, "the active layer and one merged layer");
+        for s in 4..=10 {
+            assert_eq!(read(&o, "k", s), Some(Some(d(&s.to_string()))));
+        }
+        assert_eq!(read(&o, "k", 3), None);
+        assert_eq!(o.change_count(), 7);
+    }
+
+    #[test]
+    fn large_inserts_merge_with_the_active_layer() {
+        let keys = |r: std::ops::Range<u32>, txn: u32| -> Vec<Change> {
+            r.map(|i| (format!("k{i:05}").into_bytes(), Some(d(&txn.to_string()))))
                 .collect()
         };
-        let mut v = Versions::default();
-        v.insert(1, keys(0..100)); // empty: built in one pass
-        v.insert(2, keys(50..150)); // large: merged
-        v.insert(3, keys(10..12)); // small: key by key
-        v.insert(4, vec![del("k0005"), del("zz")]);
-        for (k, want) in [
-            ("k0000", Some(Some(d("0")))),
-            ("k0005", Some(None)),
-            ("k0010", Some(Some(d("10")))),
-            ("k0060", Some(Some(d("60")))),
-            ("k0120", Some(Some(d("120")))),
-            ("zz", Some(None)),
-            ("k0200", None),
-        ] {
-            assert_eq!(v.read(k.as_bytes(), 4), want, "{k}");
-        }
-        assert_eq!(v.newest_txn(b"k0060"), Some(2));
-        assert_eq!(v.newest_txn(b"k0011"), Some(3));
-        assert_eq!(v.read(b"k0060", 1), Some(Some(d("60"))));
-        assert_eq!(v.read(b"k0120", 1), None);
-        assert_eq!(v.change_count(), 100 + 100 + 2 + 2);
-        let all = v.range(Bound::Unbounded, Bound::Unbounded, 4, usize::MAX).0;
-        assert_eq!(all.len(), 151);
-        assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
-        // A partial drain keeps the newer versions.
-        drop(v.drain_through(2));
-        assert_eq!(v.read(b"k0010", 4), Some(Some(d("10"))));
-        assert_eq!(v.read(b"k0060", 4), None);
-        assert_eq!(v.change_count(), 4);
+        let o = Overlay::default()
+            .insert(1, keys(0..100, 1))
+            .insert(2, keys(50..60, 2)) // merged: 10 >= 100 / 8
+            .insert(3, keys(55..56, 3)); // path copy
+        assert_eq!(read(&o, "k00055", 9), Some(Some(d("3"))));
+        assert_eq!(read(&o, "k00055", 2), Some(Some(d("2"))));
+        assert_eq!(read(&o, "k00055", 1), Some(Some(d("1"))));
+        assert_eq!(read(&o, "k00099", 9), Some(Some(d("1"))));
+        assert_eq!(o.change_count(), 111);
     }
 
     #[test]
-    fn tracks_the_oldest_open_snapshot() {
-        let mut s = Snapshots::default();
-        assert_eq!(s.oldest(), None);
-        s.register(4);
-        s.register(4);
-        s.register(9);
-        assert_eq!((s.oldest(), s.count()), (Some(4), 3));
-        s.unregister(4);
-        assert_eq!(s.oldest(), Some(4), "one snapshot at 4 is still open");
-        s.unregister(4);
-        assert_eq!(s.oldest(), Some(9));
+    fn a_long_chain_drops_without_recursing() {
+        let mut o = Overlay::default();
+        for txn in 1..=200_000 {
+            o = o.insert(txn, vec![put("k", "v")]);
+        }
+        drop(o);
     }
 }

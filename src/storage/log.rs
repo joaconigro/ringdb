@@ -64,8 +64,9 @@
 //!   commits or is dropped ([`Log::unpin`]), and a reset waits for no pins
 //!   ([`Log::reset`] returns `false`), since it would discard the value.
 //! - A reset moves every committed blob: the checkpoint before it has
-//!   copied them into pages. A reader that still holds a blob of the old
-//!   generation gets [`Error::Stale`] and looks the value up again. Blob
+//!   copied them into pages. The store resets a log only once no reader can
+//!   still hold one ([`Log::has_blobs`]); a read of a blob of an old
+//!   generation fails with [`Error::Stale`], which would mean a bug. Blob
 //!   reads take the generation lock for one chunk at a time, so a reset
 //!   never waits for a whole value to be read.
 //!
@@ -438,6 +439,8 @@ struct LogState {
     pristine: bool,
     /// Blobs written but not yet committed or dropped.
     pinned: usize,
+    /// True if a blob may have been written since the last reset.
+    blobs: bool,
     syncing: bool,
     poisoned: bool,
 }
@@ -505,6 +508,8 @@ impl<S: Storage> Log<S> {
                 durable_slot: None,
                 pristine,
                 pinned: 0,
+                // A pristine log holds nothing; any other may hold blobs.
+                blobs: !pristine,
                 syncing: false,
                 poisoned: false,
             }),
@@ -594,6 +599,7 @@ impl<S: Storage> Log<S> {
         s.end = RECORDS_START;
         s.allocated = RECORDS_START;
         s.pristine = true;
+        s.blobs = false;
         s.appended = base_txn;
         s.durable = base_txn;
         Ok(true)
@@ -750,6 +756,13 @@ impl<S: Storage> Log<S> {
     /// True while a blob is pinned, which postpones resets.
     pub fn is_pinned(&self) -> bool {
         self.lock().pinned > 0
+    }
+
+    /// True if a blob may have been written since the last reset, so a
+    /// reset may move a value someone still holds. Assumed after opening a
+    /// log with records.
+    pub fn has_blobs(&self) -> bool {
+        self.lock().blobs
     }
 
     /// The last transaction appended.
@@ -975,6 +988,7 @@ impl<S: Storage + 'static> Log<S> {
         s.allocated = s.allocated.max(s.end);
         s.pristine = false;
         s.pinned += 1;
+        s.blobs = true;
         Ok((
             at,
             Reserved {

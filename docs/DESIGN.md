@@ -312,20 +312,24 @@ own has no snapshot to look its target up in.
     same segment. Blobs of dropped transactions stay in the log
     until the next reset.
   - A reset moves every committed blob, since the checkpoint before it
-    copied them into pages. A blob read checks the log's generation under a
-    lock held for one 1 MiB chunk at a time, and a stale one fails with an
-    internal `Stale` error. The store then looks the value up again: the
-    checkpoint published the tree that holds it in pages before it reset
-    the log. An open `ValueReader` does the same and carries on from where
-    it was.
+    copied them into pages, but a transaction from before the checkpoint
+    may still read them in the log. The views published between two
+    checkpoints share an *era*, each era holding the next, so the era
+    before a checkpoint is alive exactly while some view from before it
+    is. A segment that may hold blobs is reset only once that era is gone:
+    an open transaction postpones the reset, and the next cut, but not the
+    checkpoint's write of the file, nor folds. The checkpoint thread looks
+    again every 10 ms meanwhile, so closing a transaction signals nothing.
+    A segment without blobs is reset at once. A blob read still checks the
+    log's generation, one 1 MiB chunk at a time, and fails with `Stale` if
+    it changed, which would now mean a bug.
   - The log format is version 2. Version 1 logs are still read, and the
     reset after recovery upgrades them.
 - **Range reads stream** in chunks: one leaf's key range at a time from the
-  tree, merged with at most 256 keys from the version overlay (fewer for
-  the first chunks). A chunk
-  takes the locks briefly and the next one seeks from where it ended, so an
-  open iterator never blocks commits, folds or checkpoints, and still sees
-  exactly its snapshot. Reverse iteration mirrors it: each chunk ends at
+  tree, merged with a cursor over the version overlay. Both come from the
+  view the transaction took when it began (see MVCC), so an iterator takes
+  no lock, never blocks commits, folds or checkpoints, and sees exactly
+  its snapshot. The next chunk seeks from where the last one ended. Reverse iteration mirrors it: each chunk ends at
   the lower pivot of the leaf that holds the end of the range, and the next
   chunk ends just before it. Reading the last N keys of a range costs about
   one root-to-leaf path, which "latest N" queries and descending indexes
@@ -337,14 +341,10 @@ own has no snapshot to look its target up in.
     each level's items in range without copying them. An entry's key and
     value are copied out once, when it is taken. Values outside their
     nodes are read when taken too, so a chunk that holds any pins its
-    tree's epoch, like a snapshot, until it is dropped. A blob that a
-    checkpoint moves meanwhile is looked up again at the iterator's
-    snapshot.
-  - Overlay keys can't be read in place (they sit behind the overlay's
-    lock), so a chunk copies its slice of them. The first chunk takes 16
-    keys and each later one twice as many, up to 256: a short scan copies
-    little, a long one takes few chunks. M1.5's immutable overlay removes
-    the copy.
+    tree's epoch, like a snapshot, until it is dropped.
+  - Overlay entries are read in place too: an entry borrows from its
+    version. The cursor walks each overlay layer's persistent map and
+    holds the nodes it is on.
 - **Read path:** pages are read through a pluggable storage layer
   (`src/storage/vfs.rs`) into a cache with CLOCK eviction
   (`src/storage/cache.rs`). Cached nodes are their pages, read in place:
@@ -411,7 +411,8 @@ own has no snapshot to look its target up in.
 (`src/storage/mvcc.rs`, `src/storage/store.rs`)
 
 - Every reader gets a consistent snapshot: it sees exactly the transactions
-  up to the one it started on, however many commit while it is open.
+  up to the one it started on, however many commit while it is open. It
+  takes no lock to do so, and holds nothing back but memory.
 - Writers use optimistic transactions, so two writers touching different
   paths both succeed. This is a real advantage over SQLite, which allows only
   one writer at a time. Commits are still ordered through the log, but the
@@ -427,36 +428,48 @@ own has no snapshot to look its target up in.
     in an in-memory **version overlay**: for each key, its versions tagged
     with their transaction number. A read checks the overlay for the newest
     version at or below its snapshot, and falls back to the tree.
-  - Versions older than every open snapshot are **folded** into the tree in
-    batches of 256 transactions, and fully at every checkpoint. A fold
-    applies its batch to the tree in one pass, sorted and keeping each key's
-    latest change, so each node on the way is rebuilt once per fold rather
-    than once per change. Recovery replays the log the same way. The overlay
-    therefore stays small unless a snapshot is held open.
+  - The overlay is immutable, like the tree: a persistent B+tree of
+    version chains (`src/storage/pmap.rs`) in a few **layers**, newest
+    first. A commit builds a new overlay that shares everything it did not
+    change, copying one path. The tree and the overlay are published
+    together as one **view** (RocksDB's "super version"), which a
+    transaction takes when it begins.
+  - Versions older than every open *write* snapshot are **folded** into the
+    tree in batches of 4,096 transactions (or 65,536 changes), and fully at
+    every checkpoint. A fold freezes the active layer, so commits go on in
+    a new one, applies the frozen layers to the tree in one pass, sorted
+    and keeping each key's latest change, so each node on the way is
+    rebuilt once per fold rather than once per change, and then publishes
+    the new tree with the frozen layers trimmed. Recovery replays the log
+    the same way. Read snapshots keep their own view, so they hold no fold
+    back, and the overlay stays small unless a write transaction is held
+    open.
   - The conflict check reads the newest version of each written key from the
-    overlay. The transaction's own snapshot stays registered until the check
-    is done, so the versions it must see cannot be folded away first.
+    overlay. A write transaction's snapshot is registered until the check is
+    done, so the versions it must see cannot be folded away first.
   - Under `Full`, a commit becomes visible to new snapshots only once it is
     durable. A reader therefore never sees, and never builds on, a commit
     that a crash could undo. The other modes make it visible at once.
-  - A checkpoint needs every transaction up to its cut folded, so a
-    snapshot held open postpones checkpoints and lets the log grow, as with
-    SQLite's WAL. `Store::checkpoint` returns `false` when that happens.
-    Closing the snapshot wakes the checkpoint thread.
-- **Readers never wait for the tree.** Folds and checkpoints build the new
-  tree beside the published one, under a lock only writers take, and then
-  publish it by swapping one `Arc`. A reader takes the published tree and
-  reads it with no lock held. Its only waits are short ones on in-memory
-  maps: the overlay while folded versions are removed, and the page cache.
-  M1.5 removes both (see "Performance plan").
-  - The published tree is swapped before the folded versions leave the
-    overlay, and reads check the overlay first, so a version is always found
-    in one place or the other.
-  - Readers never free a tree. A replaced tree goes to a retired list that
-    writers empty once no reader holds a tree. Otherwise a reader dropping
-    the last reference would pay to free every node the new tree no longer
-    shares (tens of milliseconds after a large fold), while its snapshot
-    held the next fold back, making that fold larger still.
+  - A checkpoint needs every transaction up to its cut folded, so a write
+    transaction held open postpones checkpoints and lets the log grow, as
+    with SQLite's WAL. `Store::checkpoint` returns `false` when that
+    happens. Closing it wakes the checkpoint thread. Read snapshots
+    postpone only the log's reset, and only when it holds large values (see
+    "Large values").
+- **Readers never wait.** Commits, folds and checkpoints build the new tree
+  and overlay beside the published ones, under locks only writers take, and
+  then publish them by swapping one `Arc`. A transaction takes the view
+  under a read lock held for a moment, and then reads it with no lock
+  held. The one wait left is the page cache's lock (see "Performance
+  plan").
+  - A transaction reads its view at the latest visible transaction, or at
+    the view's newest one if a later commit is visible but not in its view.
+    Folds move only visible transactions into the tree, so the snapshot is
+    never older than the view's tree.
+  - Readers never free a view. A replaced view goes to a retired list that
+    writers empty once no one else holds it. Otherwise a reader dropping
+    the last reference would pay to free every node the new view no longer
+    shares (tens of milliseconds after a large fold).
   - Measured with 2 reader threads and 1 writer (release build, in memory,
     no syncs): reads take 2 µs at p99 and at most about 0.2 ms, down from
     239 µs and 12.7 ms when readers locked the tree.
@@ -523,42 +536,43 @@ one version bump.
     the log: a plain `fsync`, then the log's full flush, which on macOS is
     still one drive flush.
   - Reads are one call into the caller's buffer, freeing needs no read, and
-    values never move, so the internal `Stale` lookups go away. Tails under
-    a page can stay in units.
+    values never move, so log resets no longer wait for readers of large
+    values. Tails under a page can stay in units.
 - **Commits copied each key about four times,** through three maps: the
   write set, the overlay, and the fold. Now (done) the write set moves into
   the overlay, sorted write sets build or merge it in one pass, folds walk
   it in key order, and a fold also runs once the overlay holds
-  `FOLD_CHANGES` changes. The fold's copy into the tree remains, until the
-  immutable overlay lets it move them.
-- **Reads copy and lock too much.** Allocating and freeing the returned keys
-  and values takes about half of a hot scan, a point read takes about seven
-  lock operations, and scans copy recent keys out of the overlay under its
-  lock.
+  `FOLD_CHANGES` changes. The fold's copy into the tree remains: readers
+  may still hold the versions it folds.
+- **Reads copied and locked too much.** Allocating and freeing the returned
+  keys and values took about half of a hot scan on macOS, a point read
+  took about seven lock operations, and scans copied recent keys out of
+  the overlay under its lock.
   - **Borrowed reads (done).** `get` returns `Bytes` and iterators yield
     `Entry` pairs, which deref to `&[u8]` and hold the `Arc` of the node
     they come from, a cached page or a node in memory: nothing is copied
     unless the caller copies it. An entry's key and value share one
-    reference. Overlay reads and large values are still copies. On Linux
-    the reference count costs about what glibc takes to allocate and copy
-    a 16-byte key and a 100-byte value, so scans of such small pairs got
-    11% slower (6.2 → 7.0 µs per 100), while with 1,000-byte values a scan
-    is 37% faster than copying. M2's API builds on this, and vector search
-    needs it.
-  - **An immutable overlay.** The overlay becomes a structure readers walk
-    without locks (for example a single-writer skiplist, as in LevelDB and
-    RocksDB), frozen when it is folded. A read transaction captures the
-    overlay and the published tree once, as RocksDB's "super version" does.
-    Iterators then copy no overlay entries and keep their root-to-leaf path
-    from leaf to leaf, since the tree no longer changes under them. Readers
-    stop holding back folds and checkpoints: they keep their old view, whose
-    pages wait in limbo. Write transactions still hold them back, because
-    their conflict checks need the versions newer than their snapshot.
-  - The published tree is swapped atomically, and the page cache is sharded
-    or lock-free.
-- **Memory has no bound under a long reader.** Limits slow writers down or
-  return an error, and metrics report the overlay, the log, pinned blobs and
-  checkpoint times.
+    reference. Large values are still copies. On Linux the reference count
+    costs about what glibc takes to allocate and copy a 16-byte key and a
+    100-byte value, so scans of such small pairs got 16% slower (6.05 →
+    7.01 µs per 100, pinned to performance cores), while with 1,000-byte
+    values a scan is 37% faster than copying. M2's API builds on this, and
+    vector search needs it.
+  - **An immutable overlay (done).** A persistent B+tree of version chains
+    in layers, frozen at each fold, which transactions read in the view
+    they took (see MVCC). Overlay reads borrow from their version.
+    Readers stop holding back folds and checkpoints: they keep their old
+    view, whose pages wait in limbo. Write transactions still hold folds
+    back, because their conflict checks need the versions newer than their
+    snapshot. Folds now take 4,096 transactions at a time: readers no
+    longer wait on them, and larger batches cost less per commit. Not done
+    yet: iterators keeping their root-to-leaf path from leaf to leaf.
+  - The page cache is sharded or lock-free. With the view, a point read
+    takes one read lock for a moment, then the cache's lock once per level.
+- **Memory has no bound under a long transaction.** A reader keeps its
+  view: the overlay and tree nodes it shares, and pages in limbo. A writer
+  also holds back folds. Limits slow writers down or return an error, and
+  metrics report the overlay, the log, pinned blobs and checkpoint times.
 
 ## Security
 

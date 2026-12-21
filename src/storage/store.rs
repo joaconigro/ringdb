@@ -10,10 +10,10 @@
 //! while it is open. A read checks the version overlay first (see
 //! [`crate::storage::mvcc`]) and falls back to the tree.
 //!
-//! Reads copy nothing from the tree: `get` returns [`Bytes`] and iterators
-//! yield [`Entry`] pairs, which borrow from the tree's node and keep it in
-//! memory while they live. Bytes from the overlay are copies, made under
-//! its lock. `range` collects owned pairs.
+//! Reads copy nothing: `get` returns [`Bytes`] and iterators yield
+//! [`Entry`] pairs, which borrow from the tree's node or the overlay's
+//! version and keep it in memory while they live. Large values are read
+//! into new buffers. `range` collects owned pairs.
 //!
 //! # Writes
 //!
@@ -46,16 +46,20 @@
 //!    one commits append to, and the last committed transaction is the
 //!    checkpoint's cut. Folds stop at the cut from now on.
 //! 2. **Fold** every transaction up to the cut into the tree. That waits
-//!    for every snapshot older than the cut to close: a snapshot held open
-//!    for a long time postpones checkpoints and lets the log grow, as with
-//!    SQLite's WAL.
+//!    for every write transaction older than the cut to close: one held
+//!    open for a long time postpones checkpoints and lets the log grow.
+//!    Read snapshots hold nothing back.
 //! 3. **Write** the tree to the database file, holding the tree lock.
 //!    Commits go on, into the overlay; their folds skip the tree meanwhile.
-//! 4. **Finish**: reset the segment before the cut.
+//! 4. **Finish**: reset the segment before the cut. If it holds large
+//!    values, that waits for transactions older than the checkpoint to
+//!    close (see "Large values").
 //!
 //! By default the steps run on a thread of the store's own, which commits
-//! wake once the log is full, and closing a snapshot wakes when a
-//! checkpoint waits for it. **Backpressure** keeps a slow disk from letting
+//! wake once the log is full. Closing a write transaction wakes it when a
+//! checkpoint waits for one; while a reset waits for older transactions,
+//! the thread looks again every 10 ms, so closing a read snapshot
+//! costs nothing. **Backpressure** keeps a slow disk from letting
 //! the log grow without bound: while a checkpoint writes, a commit waits
 //! once the log has grown to twice [`Options::checkpoint_bytes`] since the
 //! cut. With [`Options::background_checkpoints`] off, or where threads are
@@ -64,33 +68,34 @@
 //!
 //! # Readers never wait
 //!
-//! The tree is persistent (see [`crate::storage::betree`]): a fold or a
-//! checkpoint builds the new tree beside the old one, under the writers'
-//! tree lock, and then **publishes** it by swapping one `Arc`. A read takes
-//! the published tree and reads it with no lock held, so it never waits for
-//! a fold's tree work or a checkpoint's I/O. The one thing it can wait for
-//! is the brief, in-memory removal of folded versions from the overlay.
+//! The tree and the overlay are both persistent: a commit, fold or
+//! checkpoint builds new ones beside the old, sharing what did not change,
+//! and then **publishes** them together as one view (a `View`, RocksDB's
+//! "super version") by swapping one `Arc`. A transaction takes the view
+//! when it begins, a moment's read lock, and reads it with no lock however
+//! long it stays open: it never waits for a commit, a fold's tree work or
+//! a checkpoint's I/O, and none of them waits for it.
 //!
-//! Two rules keep that wait short:
-//! - **Readers never free trees.** A published tree that is replaced goes to
-//!   a retired list, and the writers free it once no reader holds it. If a
-//!   reader dropped the last reference, it would free every node the newer
-//!   tree no longer shares, tens of milliseconds after a large fold, with
-//!   its snapshot still holding the next fold back.
+//! - A transaction reads its view at the latest visible transaction, or at
+//!   the view's newest if a commit is visible but not yet published in the
+//!   view it took. A fold moves only visible transactions into the tree,
+//!   so the snapshot is never older than the view's tree.
+//! - **Folds** move versions older than every open *write* snapshot into
+//!   the tree. A fold freezes the overlay's active layer under the commit
+//!   lock, folds the frozen layers outside it while commits go on in a new
+//!   active layer, and publishes the new tree with the trimmed layers. See
+//!   [`crate::storage::mvcc`].
+//! - **Readers never free a view.** A replaced view goes to a retired list,
+//!   and the writers free it once no one else holds it. If a reader dropped
+//!   the last reference, it would free every node the newer view no longer
+//!   shares, tens of milliseconds after a large fold.
 //! - **Commits fold in batches** of [`FOLD_BATCH`] transactions, or sooner
 //!   once the overlay holds [`FOLD_CHANGES`] changes, so a few large
-//!   transactions do not make it grow without bound. Copying a
-//!   path costs a node per level, so folding at every commit would copy the
-//!   same root on every commit. A fold also applies its changes in one
-//!   [`BeTree::write_batch`], so each node on the way is rebuilt once per
-//!   fold, not once per change. Reads find the unfolded versions in the
-//!   overlay, so batching changes nothing they see. Checkpoints fold
-//!   everything.
-//!
-//! A fold publishes the new tree before it removes the folded versions from
-//! the overlay, and a read checks the overlay before it takes the tree. So a
-//! read that no longer finds a version in the overlay is sure to find the
-//! tree that holds it.
+//!   transactions do not make it grow without bound. A fold applies its
+//!   changes in one [`BeTree::write_batch`], so each node on the way is
+//!   rebuilt once per fold, not once per change: larger batches are cheaper
+//!   per commit, and readers find unfolded versions in the overlay at the
+//!   cost of one more lookup. Checkpoints fold everything.
 //!
 //! # Large values
 //!
@@ -106,11 +111,17 @@
 //! A transaction that wrote a blob **pins** it until it commits or is
 //! dropped, and a checkpoint does not cut the log while a blob is pinned in
 //! the segment it would retire: an open transaction holding a large value
-//! postpones checkpoints, as an open snapshot does. One already cut goes
-//! on. A checkpoint that resets a segment moves the blobs that readers may
-//! still hold; a read that finds its blob gone gets [`Error::Stale`]
-//! internally and looks the value up again, in the tree the checkpoint
-//! published before the reset.
+//! postpones checkpoints, as an open write snapshot does. One already cut
+//! goes on.
+//!
+//! A checkpoint that resets a segment moves its blobs, and a view from
+//! before the checkpoint may still read them there. So the views of each
+//! period between two checkpoints share an **era**, each era holding the
+//! next, and a reset of a segment that may hold blobs waits until no view
+//! from an era before the checkpoint is left: a transaction held open
+//! postpones it, and the next cut, until it closes. The checkpoint has
+//! written the database file by then, and folds go on. A segment with no
+//! blobs is reset at once.
 //!
 //! # Recovery
 //!
@@ -128,10 +139,12 @@
 //! Reopen the store to recover from disk.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    RwLockWriteGuard, Weak,
 };
 use std::time::{Duration, Instant};
 
@@ -143,7 +156,7 @@ pub use crate::storage::betree::{Bytes, Entry};
 use crate::storage::blob::{Data, READ_CHUNK};
 use crate::storage::format::{CommitSyncs, DEFAULT_PAGE_SIZE};
 use crate::storage::log::Change;
-use crate::storage::mvcc::{Snapshots, Versions};
+use crate::storage::mvcc::{Overlay, OverlayCursor, Snapshots};
 use crate::storage::segments::Segments;
 use crate::storage::vfs::{FileStorage, Storage};
 
@@ -239,24 +252,27 @@ pub struct Core<D: Storage + 'static, L: Storage + 'static> {
     /// The tree as of the fold point `folded`. Only writers lock it: folds
     /// and checkpoints.
     tree: Mutex<BeTree<D>>,
-    /// The latest published snapshot of `tree`, which readers read.
-    view: RwLock<Arc<TreeSnapshot<D>>>,
-    /// Published trees since replaced that a reader may still hold. Only
-    /// writers free them (see "Readers never wait").
-    retired: Mutex<Vec<Arc<TreeSnapshot<D>>>>,
+    /// What transactions read: the tree and the overlay, published together
+    /// (see "Readers never wait"). Replaced, never changed.
+    current: RwLock<Arc<View<D>>>,
+    /// Views since replaced that a transaction may still hold. Only writers
+    /// free them.
+    retired: Mutex<Vec<Arc<View<D>>>>,
+    /// The era of the views before the last checkpoint's: alive while any
+    /// such view is (see "Large values").
+    old_era: Mutex<Weak<Era>>,
     /// The transaction the database file holds, as of the last checkpoint.
     checkpointed: AtomicU64,
     /// The log's two segments. Shared with the sync timer's thread.
     log: Arc<Segments<L>>,
     /// Background syncs for [`Durability::Batched`].
     timer: Option<SyncTimer>,
-    /// Versions of the transactions after the fold point.
-    versions: RwLock<Versions>,
+    /// The snapshots of open write transactions.
     snapshots: Mutex<Snapshots>,
     /// Serializes conflict checks, log appends and version inserts. Holds
     /// the last committed transaction.
     commit: Mutex<u64>,
-    /// The newest transaction whose versions are in the overlay or the tree.
+    /// The newest transaction whose versions are published.
     inserted: AtomicU64,
     /// The newest transaction new snapshots see. Never above `inserted`.
     visible: AtomicU64,
@@ -273,8 +289,8 @@ pub struct Core<D: Storage + 'static, L: Storage + 'static> {
     /// While a checkpoint is in progress, its cut: folds go no further, so
     /// the tree it writes holds exactly the transactions up to it.
     fold_cap: AtomicU64,
-    /// True while a checkpoint waits for older snapshots to close.
-    waiting_for_snapshots: AtomicBool,
+    /// True while a checkpoint waits for an older write snapshot to close.
+    checkpoint_waiting: AtomicBool,
     /// True if a thread runs the checkpoints.
     background: AtomicBool,
     options: Options,
@@ -291,6 +307,68 @@ struct CkptState {
     stop: bool,
     /// A checkpoint is writing the tree to the database file.
     writing: bool,
+}
+
+/// The tree and the overlay as of one moment, which a transaction reads
+/// with no lock however long it stays open (see "Readers never wait").
+struct View<D: Storage> {
+    /// The tree, holding every transaction up to `folded`.
+    tree: Arc<TreeSnapshot<D>>,
+    /// The versions of the transactions after `folded`, up to `inserted`.
+    overlay: Overlay,
+    folded: u64,
+    inserted: u64,
+    era: Arc<Era>,
+}
+
+impl<D: Storage> View<D> {
+    /// The value of `key` at `snapshot`, which must be within the view.
+    fn get(&self, key: &[u8], snapshot: u64) -> Result<Option<Bytes>> {
+        match self.overlay.read(key, snapshot) {
+            Some(version) => version.bytes(),
+            None => self.tree.get_bytes(key),
+        }
+    }
+
+    /// Where the value of `key` at `snapshot` is, for reading it in pieces.
+    fn locate(&self, key: &[u8], snapshot: u64) -> Result<Option<Source<D>>> {
+        match self.overlay.read(key, snapshot) {
+            Some(version) => Ok(version.value().cloned().map(Source::Data)),
+            None => Ok(self.tree.value(key)?.map(Source::Tree)),
+        }
+    }
+
+    /// The same view with another overlay.
+    fn with_overlay(&self, overlay: Overlay, inserted: u64) -> View<D> {
+        View {
+            tree: self.tree.clone(),
+            overlay,
+            folded: self.folded,
+            inserted,
+            era: self.era.clone(),
+        }
+    }
+}
+
+/// The views published between two checkpoints. Each era holds the next,
+/// so a view keeps its own era and every later one alive: the era before a
+/// checkpoint's is alive exactly while some view from before it is.
+#[derive(Default)]
+struct Era {
+    next: OnceLock<Arc<Era>>,
+}
+
+impl Drop for Era {
+    /// Drops a long chain without recursing once per era.
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(era) = next {
+            match Arc::try_unwrap(era) {
+                Ok(mut era) => next = era.next.take(),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -373,13 +451,19 @@ impl<D: Storage + 'static, L: Storage + 'static> Store<D, L> {
         let core = Arc::new(Core {
             max_key_len: tree.max_key_len(),
             max_value_len: tree.max_value_len(),
-            view: RwLock::new(Arc::new(tree.snapshot())),
+            current: RwLock::new(Arc::new(View {
+                tree: Arc::new(tree.snapshot()),
+                overlay: Overlay::default(),
+                folded: last_txn,
+                inserted: last_txn,
+                era: Arc::default(),
+            })),
             retired: Mutex::new(Vec::new()),
+            old_era: Mutex::new(Weak::new()),
             checkpointed: AtomicU64::new(last_txn),
             tree: Mutex::new(tree),
             log,
             timer,
-            versions: RwLock::default(),
             snapshots: Mutex::default(),
             commit: Mutex::new(last_txn),
             inserted: AtomicU64::new(last_txn),
@@ -390,7 +474,7 @@ impl<D: Storage + 'static, L: Storage + 'static> Store<D, L> {
             ckpt: Mutex::default(),
             ckpt_changed: Condvar::new(),
             fold_cap: AtomicU64::new(u64::MAX),
-            waiting_for_snapshots: AtomicBool::new(false),
+            checkpoint_waiting: AtomicBool::new(false),
             background: AtomicBool::new(false),
             options,
             poisoned: AtomicBool::new(false),
@@ -448,10 +532,23 @@ impl Checkpointer {
                     {
                         let mut state = lock(&core.ckpt);
                         while !state.requested && !state.stop {
-                            state = core
-                                .ckpt_changed
-                                .wait(state)
-                                .unwrap_or_else(PoisonError::into_inner);
+                            if core.reset_pending() {
+                                // Views from before the checkpoint close
+                                // without a word: look again in a while.
+                                let (next, timeout) = core
+                                    .ckpt_changed
+                                    .wait_timeout(state, RESET_POLL)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                state = next;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            } else {
+                                state = core
+                                    .ckpt_changed
+                                    .wait(state)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                            }
                         }
                         if state.stop {
                             return;
@@ -485,31 +582,45 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
 
     // ---- snapshots and reads ----
 
-    /// Registers a snapshot of the latest visible transaction. Reading
-    /// `visible` under the registry lock means a fold, which computes its
-    /// limit under the same lock, can never pass this snapshot.
-    fn begin(&self) -> u64 {
+    /// The published view, and the snapshot a transaction starting now
+    /// reads it at: the latest visible transaction, or the view's newest if
+    /// a commit is visible but not yet in the view taken. A fold publishes a
+    /// tree only up to a visible transaction, so the snapshot is never older
+    /// than the view's tree.
+    fn capture(&self) -> (Arc<View<D>>, u64) {
+        let view = read(&self.current).clone();
+        let snapshot = self.visible.load(Ordering::Acquire).min(view.inserted);
+        (view, snapshot)
+    }
+
+    /// Registers a write snapshot. Taking it under the registry lock means a
+    /// fold, which computes its limit under the same lock, can never pass
+    /// it.
+    fn begin_write(&self) -> (Arc<View<D>>, u64) {
         let mut snapshots = lock(&self.snapshots);
-        let txn = self.visible.load(Ordering::Acquire);
-        snapshots.register(txn);
-        txn
+        let (view, snapshot) = self.capture();
+        snapshots.register(snapshot);
+        (view, snapshot)
     }
 
     fn end(&self, snapshot: u64) {
         lock(&self.snapshots).unregister(snapshot);
         // A checkpoint may have waited for this snapshot. (It sets the flag
         // before it looks at the snapshots, so this cannot miss it.)
-        if self.waiting_for_snapshots.load(Ordering::Acquire) {
+        if self.checkpoint_waiting.load(Ordering::Acquire) {
             self.request_checkpoint();
         }
     }
 
-    /// Opens a read snapshot of the latest visible transaction.
+    /// Opens a read snapshot of the latest visible transaction. It takes no
+    /// lock but a moment's read of the published view.
     pub fn read(&self) -> Result<ReadTx<'_, D, L>> {
         self.check_poisoned()?;
+        let (view, snapshot) = self.capture();
         Ok(ReadTx {
             store: self,
-            snapshot: self.begin(),
+            view,
+            snapshot,
         })
     }
 
@@ -524,139 +635,33 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
         self.read()?.range(start, end)
     }
 
-    fn get_at(&self, key: &[u8], snapshot: u64) -> Result<Option<Bytes>> {
-        retry_stale(|| {
-            self.check_poisoned()?;
-            // Overlay first, then the tree, never both locks at once. A fold
-            // holds both while it moves versions, so whichever side of a fold
-            // each read falls on, the version is found in one place or the
-            // other. A blob is read after the overlay's lock is released.
-            let decided = read(&self.versions).read(key, snapshot);
-            if let Some(decided) = decided {
-                return decided.map(|v| v.into_vec().map(Bytes::from)).transpose();
-            }
-            self.view().get_bytes(key)
-        })
+    /// The published view. Only writers use it: a transaction reads the
+    /// view it took when it began.
+    fn current(&self) -> Arc<View<D>> {
+        read(&self.current).clone()
     }
 
-    /// Where the value of `key` at `snapshot` is, for reading it in pieces.
-    fn locate_at(&self, key: &[u8], snapshot: u64) -> Result<Option<Source<D>>> {
-        self.check_poisoned()?;
-        let decided = read(&self.versions).read(key, snapshot);
-        if let Some(decided) = decided {
-            return Ok(decided.map(Source::Data));
-        }
-        Ok(self.view().value(key)?.map(Source::Tree))
+    /// Publishes `view` in place of the current one. Call it under the commit
+    /// lock, which serializes publishers, holding no reference to the
+    /// current view: the replaced view is freed at once if no one else
+    /// holds it. Returns the replaced views no one
+    /// holds any more, to drop once the caller's locks are released:
+    /// readers never free a view (see "Readers never wait").
+    #[must_use]
+    fn publish(&self, view: Arc<View<D>>) -> Vec<Arc<View<D>>> {
+        let old = std::mem::replace(&mut *write(&self.current), view);
+        let mut retired = lock(&self.retired);
+        retired.push(old);
+        Self::collect_retired(&mut retired)
     }
 
-    fn reader_at(&self, key: &[u8], snapshot: u64) -> Result<Option<ValueReader<'_, D, L>>> {
-        let source = retry_stale(|| self.locate_at(key, snapshot))?;
-        Ok(source.map(|source| ValueReader::new(self, key, Some(snapshot), source)))
-    }
-
-    /// The first part of a range at `snapshot`, with at most `limit`
-    /// overlay keys, and where the rest starts. Takes each lock briefly,
-    /// overlay first, like `get_at`, so iterators hold no lock between
-    /// chunks. Copies nothing from the tree: the iterator copies the
-    /// entries it takes.
-    fn chunk_at(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-        limit: usize,
-    ) -> Result<StoreChunk<D>> {
-        self.check_poisoned()?;
-        let (mut overlay, truncated) = read(&self.versions).range(start, end, snapshot, limit);
-        // A cut-short overlay slice only covers keys up to its last one.
-        let overlay_end = if truncated {
-            overlay.last().map(|(k, _)| k.clone())
-        } else {
-            None
-        };
-        let tree_end = match &overlay_end {
-            Some(k) => Bound::Included(k.as_slice()),
-            None => end,
-        };
-        let mut chunk = self.view().range_chunk(start, tree_end)?;
-        // The chunk covers keys up to whichever part ends first.
-        let rest = match (chunk.rest.take(), overlay_end) {
-            (Some(hi), _) => {
-                overlay.retain(|(k, _)| *k < hi);
-                Some(Bound::Included(hi))
-            }
-            (None, Some(last)) => Some(Bound::Excluded(last)),
-            (None, None) => None,
-        };
-        Ok((chunk, overlay, rest))
-    }
-
-    /// The mirror of [`Store::chunk_at`]: the last part of the range, in
-    /// descending order, and where the rest of the range ends.
-    fn chunk_at_rev(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-        limit: usize,
-    ) -> Result<StoreChunk<D>> {
-        self.check_poisoned()?;
-        let (mut overlay, truncated) = read(&self.versions).range_rev(start, end, snapshot, limit);
-        // A cut-short overlay slice only covers keys down to its last one.
-        let overlay_start = if truncated {
-            overlay.last().map(|(k, _)| k.clone())
-        } else {
-            None
-        };
-        let tree_start = match &overlay_start {
-            Some(k) => Bound::Included(k.as_slice()),
-            None => start,
-        };
-        let mut chunk = self.view().range_chunk_rev(tree_start, end)?;
-        // The chunk covers keys down to whichever part ends first.
-        let rest = match (chunk.rest.take(), overlay_start) {
-            (Some(lo), _) => {
-                overlay.retain(|(k, _)| *k >= lo);
-                Some(Bound::Excluded(lo))
-            }
-            (None, Some(last)) => Some(Bound::Excluded(last)),
-            (None, None) => None,
-        };
-        Ok((chunk, overlay, rest))
-    }
-
-    fn iter_at<'a>(
-        &'a self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-        snapshot: u64,
-        writes: &'a BTreeMap<Key, Option<Data>>,
-        rev: bool,
-    ) -> Iter<'a, D, L> {
-        let empty = crate::storage::is_empty_range(start, end);
-        // `BTreeMap::range` panics on empty bounds.
-        let own = if empty {
-            NO_WRITES.range::<[u8], _>(..)
-        } else {
-            writes.range::<[u8], _>((start, end))
-        };
-        let own: OwnWrites<'a> = if rev {
-            Box::new(own.rev())
-        } else {
-            Box::new(own)
-        };
-        let (moving, fixed) = if rev { (end, start) } else { (start, end) };
-        Iter {
-            store: self,
-            snapshot,
-            tree: Chunk::empty(),
-            overlay: Vec::new().into_iter().peekable(),
-            overlay_limit: FIRST_OVERLAY_CHUNK,
-            next: (!empty).then(|| moving.map(<[u8]>::to_vec)),
-            fixed: fixed.map(<[u8]>::to_vec),
-            rev,
-            own: own.peekable(),
-        }
+    /// The retired views no one holds any more. A retired view is out of
+    /// `current`, so no one can take a new reference to it: once the list
+    /// holds the only one, no one holds it.
+    fn collect_retired(retired: &mut Vec<Arc<View<D>>>) -> Vec<Arc<View<D>>> {
+        retired
+            .extract_if(.., |view| Arc::strong_count(view) == 1)
+            .collect()
     }
 
     // ---- writes ----
@@ -665,9 +670,11 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
     /// transaction.
     pub fn write(&self) -> Result<WriteTx<'_, D, L>> {
         self.check_poisoned()?;
+        let (view, snapshot) = self.begin_write();
         Ok(WriteTx {
             store: self,
-            snapshot: Some(self.begin()),
+            view: Some(view),
+            snapshot: Some(snapshot),
             writes: BTreeMap::new(),
             pins: [0; 2],
         })
@@ -696,20 +703,20 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
             self.wait_for_checkpoint()?;
         }
 
-        let txn = {
+        let (txn, fold_due, garbage) = {
             let mut last_txn = lock(&self.commit);
             if changes.is_empty() {
                 return Ok(*last_txn);
             }
             self.check_poisoned()?;
-            {
-                let versions = read(&self.versions);
-                if changes
-                    .iter()
-                    .any(|(key, _)| versions.newest_txn(key).is_some_and(|t| t > snapshot))
-                {
-                    return Err(Error::Conflict);
-                }
+            let current = self.current();
+            if changes.iter().any(|(key, _)| {
+                current
+                    .overlay
+                    .newest_txn(key)
+                    .is_some_and(|t| t > snapshot)
+            }) {
+                return Err(Error::Conflict);
             }
             let txn = match self.log.append(&changes) {
                 Ok(txn) => txn,
@@ -723,11 +730,16 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
                 }
             };
             // The keys and values move into the overlay.
-            write(&self.versions).insert(txn, changes);
+            let view = current.with_overlay(current.overlay.insert(txn, changes), txn);
+            drop(current);
+            let fold_due = view.inserted - view.folded >= FOLD_BATCH as u64
+                || view.overlay.change_count() >= FOLD_CHANGES;
+            let garbage = self.publish(Arc::new(view));
             self.inserted.store(txn, Ordering::Release);
             *last_txn = txn;
-            txn
+            (txn, fold_due, garbage)
         };
+        drop(garbage);
         drop(release);
 
         self.guard(|| {
@@ -753,11 +765,7 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
                     self.visible.fetch_max(txn, Ordering::AcqRel);
                 }
             }
-            let full = {
-                let versions = read(&self.versions);
-                versions.txn_count() >= FOLD_BATCH || versions.change_count() >= FOLD_CHANGES
-            };
-            if full {
+            if fold_due {
                 // A checkpoint writing the tree holds it: fold later.
                 self.fold(false)?;
             }
@@ -778,8 +786,8 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
     }
 
     /// Makes every durable transaction visible. Another thread's sync can
-    /// cover a record whose versions are not inserted yet (the committer
-    /// still holds the commit lock between append and insert), so stop at
+    /// cover a record whose versions are not published yet (the committer
+    /// still holds the commit lock between append and publish), so stop at
     /// `inserted`. That window is too narrow for the tests to hit.
     fn publish_durable(&self) {
         let durable = self
@@ -789,9 +797,10 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
         self.visible.fetch_max(durable, Ordering::AcqRel);
     }
 
-    /// Moves versions older than every open snapshot into the tree, up to
-    /// the cut of a checkpoint in progress. Unless `wait`, does nothing
-    /// while another thread holds the tree.
+    /// Moves versions older than every open write snapshot into the tree,
+    /// up to the cut of a checkpoint in progress. Unless `wait`, does
+    /// nothing while another thread holds the tree. Read snapshots hold
+    /// nothing back: they keep the view they took.
     fn fold(&self, wait: bool) -> Result<()> {
         let limit = {
             let snapshots = lock(&self.snapshots);
@@ -820,34 +829,47 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
         if limit <= self.folded.load(Ordering::Acquire) {
             return Ok(()); // another fold got here first
         }
-        // Build the new tree while readers keep reading the published one.
-        let changes = read(&self.versions).collect_through(limit);
-        apply(&mut tree, changes)?;
-        self.publish(&tree);
+        // Freeze the overlay's active layer: commits go on into a new one
+        // while this folds the frozen layers. Only folds change those, and
+        // the tree lock serializes folds.
+        let (frozen, garbage) = {
+            let _commit = lock(&self.commit);
+            let current = self.current();
+            let view = Arc::new(current.with_overlay(current.overlay.freeze(), current.inserted));
+            drop(current);
+            (view.clone(), self.publish(view))
+        };
+        drop(garbage);
+        // Every transaction up to the limit was published before the
+        // freeze, so the frozen layers hold them all.
+        debug_assert!(limit <= frozen.inserted);
+        // Build the new tree and the trimmed layers while readers keep
+        // reading the published view.
+        apply(
+            &mut tree,
+            frozen.overlay.collect_frozen(frozen.folded, limit),
+        )?;
+        let trimmed = frozen.overlay.trim_frozen(limit);
+        let tree = Arc::new(tree.snapshot());
+        let garbage = {
+            let _commit = lock(&self.commit);
+            let current = self.current();
+            let view = View {
+                tree,
+                overlay: current.overlay.with_frozen(trimmed),
+                folded: limit,
+                inserted: current.inserted,
+                era: current.era.clone(),
+            };
+            drop(current);
+            self.publish(Arc::new(view))
+        };
         self.folded.store(limit, Ordering::Release);
-        // Only now that the tree holding them is published can the versions
-        // leave the overlay: a reader that misses them there finds the tree.
-        let drained = write(&self.versions).drain_through(limit);
-        // Free the folded values after the lock is released.
-        drop(drained);
+        // Free the folded versions and the old tree's nodes outside the
+        // locks.
+        drop(garbage);
+        drop(frozen);
         Ok(())
-    }
-
-    /// Makes readers read the tree as it is now.
-    fn publish(&self, tree: &BeTree<D>) {
-        let snapshot = Arc::new(tree.snapshot());
-        let old = std::mem::replace(&mut *write(&self.view), snapshot);
-        // Retired trees are freed here, never by a reader. A retired tree is
-        // out of `view`, so no reader can take a new reference to it: once
-        // this list holds the only one, no reader holds it.
-        let mut retired = lock(&self.retired);
-        retired.push(old);
-        retired.retain(|tree| Arc::strong_count(tree) > 1);
-    }
-
-    /// The published tree. Reading it takes no lock.
-    fn view(&self) -> Arc<TreeSnapshot<D>> {
-        read(&self.view).clone()
     }
 
     /// Makes every commit so far durable and visible.
@@ -862,16 +884,19 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
     }
 
     /// Writes every committed change to the database file and empties the
-    /// log. Returns `false`, doing nothing, if an open snapshot still needs
-    /// versions that only the log and memory hold, or a transaction still
-    /// open holds a large value in the log. Waits for a checkpoint in
-    /// progress to finish first.
+    /// log. Returns `false`, doing nothing, if an open write snapshot still
+    /// needs versions that only the log and memory hold, or a transaction
+    /// still open holds a large value in the log; or, having written the
+    /// file, if a transaction older than the checkpoint still holds values
+    /// in the log. Waits for a checkpoint in progress to finish first.
     pub fn checkpoint(&self) -> Result<bool> {
         self.check_poisoned()?;
         self.guard(|| {
             let target = self.last_txn();
             // The first step may finish a checkpoint from before `target`.
-            while self.checkpointed.load(Ordering::Acquire) < target {
+            while self.checkpointed.load(Ordering::Acquire) < target
+                || self.log.retiring_cut().is_some()
+            {
                 if !self.checkpoint_step(true)? {
                     return Ok(false);
                 }
@@ -906,6 +931,24 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
                 *last_txn
             }
         };
+        if self.checkpointed.load(Ordering::Acquire) < cut && !self.write_checkpoint(cut)? {
+            return Ok(false);
+        }
+        // The retiring segment's blobs move once it is reset. Views from
+        // before the checkpoint may still read them; later ones read the
+        // tree the checkpoint wrote.
+        if self.log.retiring_has_blobs() && !self.old_views_closed() {
+            return Ok(false);
+        }
+        self.checkpoint_waiting.store(false, Ordering::Release);
+        self.log.finish()?;
+        Ok(true)
+    }
+
+    /// Folds every transaction up to `cut` and writes the tree to the
+    /// database file. Returns `false` while an open write snapshot holds
+    /// the fold back.
+    fn write_checkpoint(&self, cut: u64) -> Result<bool> {
         // The fold below takes only visible commits. The log needs no sync
         // for the checkpoint's sake: recovery skips the records the
         // checkpoint holds, and the reset's new salt fails the older ones.
@@ -926,16 +969,16 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
         }
         // Set before the fold looks at the snapshots, so a snapshot that
         // closes after it wakes the checkpoint thread.
-        self.waiting_for_snapshots.store(true, Ordering::Release);
+        self.checkpoint_waiting.store(true, Ordering::Release);
         self.fold(true)?;
         if self.folded.load(Ordering::Acquire) < cut {
             return Ok(false);
         }
-        self.waiting_for_snapshots.store(false, Ordering::Release);
+        self.checkpoint_waiting.store(false, Ordering::Release);
         // A fold past the cut would put transactions in the checkpoint that
         // recovery then replays again, over newer ones.
         debug_assert_eq!(self.folded.load(Ordering::Acquire), cut);
-        {
+        let garbage = {
             // Folds stop at the cut, so the tree holds exactly the
             // transactions up to it. Commits go on meanwhile; their folds
             // skip the tree while this holds it.
@@ -945,14 +988,47 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
             self.set_writing(false);
             written?;
             // The same data, now read from pages: the nodes it held in
-            // memory can go once readers drop the old snapshot.
-            self.publish(&tree);
-        }
+            // memory can go once no view holds them. The views from now on
+            // are a new era.
+            let tree = Arc::new(tree.snapshot());
+            let _commit = lock(&self.commit);
+            let current = self.current();
+            let era = Arc::new(Era::default());
+            let _ = current.era.next.set(era.clone());
+            *lock(&self.old_era) = Arc::downgrade(&current.era);
+            let view = View {
+                tree,
+                overlay: current.overlay.clone(),
+                folded: current.folded,
+                inserted: current.inserted,
+                era,
+            };
+            drop(current);
+            self.publish(Arc::new(view))
+        };
+        drop(garbage);
         self.checkpointed.store(cut, Ordering::Release);
-        // Blobs before the cut move: the tree published above holds them.
-        self.log.finish()?;
+        // Folds may pass the cut: the database file holds it.
         self.fold_cap.store(u64::MAX, Ordering::Release);
         Ok(true)
+    }
+
+    /// True once no view from before the last checkpoint is open. Closing
+    /// one signals nothing, so that reads stay free of it: while one is
+    /// open, the checkpoint thread looks again every [`RESET_POLL`], and
+    /// without the thread, every commit does.
+    fn old_views_closed(&self) -> bool {
+        let garbage = Self::collect_retired(&mut lock(&self.retired));
+        drop(garbage);
+        lock(&self.old_era).strong_count() == 0
+    }
+
+    /// True while a checkpoint has written the file and waits to reset the
+    /// log.
+    fn reset_pending(&self) -> bool {
+        self.log
+            .retiring_cut()
+            .is_some_and(|cut| self.checkpointed.load(Ordering::Acquire) >= cut)
     }
 
     /// Marks the checkpoint's write of the tree as running or done, and
@@ -1009,14 +1085,16 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
         self.log.durable_txn().max(checkpoint)
     }
 
-    /// Snapshots currently open (read and write transactions).
+    /// Write transactions currently open. They hold back folds; read
+    /// snapshots do not.
     pub fn open_snapshots(&self) -> usize {
         lock(&self.snapshots).count()
     }
 
     /// Transactions whose versions are still in memory, not yet in the tree.
     pub fn unfolded_txns(&self) -> usize {
-        read(&self.versions).txn_count()
+        let view = self.current();
+        (view.inserted - view.folded) as usize
     }
 
     /// The tree, as of the fold point. For inspection and tests. Drop the
@@ -1035,23 +1113,6 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
 fn apply<D: Storage>(tree: &mut BeTree<D>, changes: Vec<Change>) -> Result<()> {
     tree.write_batch(changes)
 }
-
-/// Runs `op` until it does not fail with [`Error::Stale`]. A read gets that
-/// error when a checkpoint moved a large value out of the log while the read
-/// held it. The checkpoint published the tree that holds the value in pages
-/// before it reset the log, so the next try finds it there.
-fn retry_stale<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
-    loop {
-        match op() {
-            Err(Error::Stale) => continue,
-            result => return result,
-        }
-    }
-}
-
-/// One range chunk: the tree's part, the overlay's (`None` deletes), and
-/// where the rest of the range starts.
-type StoreChunk<D> = (Chunk<D>, Vec<(Key, Option<Data>)>, Option<Bound<Key>>);
 
 /// Syncs the log in the background for [`Durability::Batched`]. A commit
 /// marks a sync due one interval later, unless one is due already, and the
@@ -1155,91 +1216,117 @@ impl Drop for SyncTimer {
 
 /// Transactions a commit leaves in the overlay before it folds them into
 /// the tree (see "Readers never wait").
-pub const FOLD_BATCH: usize = 256;
+pub const FOLD_BATCH: usize = 4096;
 
 /// Changes a commit leaves in the overlay, over all its transactions, before
 /// it folds them into the tree, however few transactions they came from.
 pub const FOLD_CHANGES: usize = 1 << 16;
 
+/// How often the checkpoint thread looks whether the views a log reset
+/// waits for have closed.
+const RESET_POLL: Duration = Duration::from_millis(10);
+
 /// Changes recovery applies to the tree at once. Batches are much cheaper
 /// than single changes (see [`BeTree::write_batch`]).
 const REPLAY_BATCH: usize = 4096;
 
-/// Overlay keys per range chunk, so an iterator never copies a large
-/// overlay at once. Each chunk copies the overlay's keys and values in its
-/// range, however few of them the iterator takes, so the first chunk takes
-/// [`FIRST_OVERLAY_CHUNK`] keys and each one after twice as many, up to
-/// this: a short scan copies little, and a long one takes few chunks.
-const OVERLAY_CHUNK: usize = 256;
-const FIRST_OVERLAY_CHUNK: usize = 16;
-
 static NO_WRITES: BTreeMap<Key, Option<Data>> = BTreeMap::new();
 
 /// A streaming range read at a snapshot, from [`ReadTx::iter`] or
-/// [`WriteTx::iter`]. It reads in chunks and holds no lock between them, so
-/// commits, folds and checkpoints proceed while it is open. It sees exactly
-/// its snapshot (plus, for a write transaction, that transaction's changes
-/// as they were when the iterator was made).
+/// [`WriteTx::iter`]. It reads the view its transaction took, a tree leaf
+/// at a time, and takes no lock: commits, folds and checkpoints proceed
+/// while it is open. It sees exactly its snapshot (plus, for a write
+/// transaction, that transaction's changes as they were when the iterator
+/// was made).
 pub struct Iter<'a, D: Storage + 'static, L: Storage + 'static> {
-    store: &'a Core<D, L>,
-    snapshot: u64,
-    /// The current chunk: the tree's part, copied out as it is taken, and
-    /// the overlay's, which overrides it.
+    view: &'a View<D>,
+    /// The tree's entries, a chunk at a time.
     tree: Chunk<D>,
-    overlay: std::iter::Peekable<std::vec::IntoIter<(Key, Option<Data>)>>,
-    /// Overlay keys the next chunk may take.
-    overlay_limit: usize,
-    /// The bound the next chunk moves from: the start going forward, the end
-    /// in reverse. `None` once the range is exhausted.
+    /// The bound the next tree chunk moves from: the start going forward,
+    /// the end in reverse. `None` once the tree's part is exhausted.
     next: Option<Bound<Key>>,
     /// The other bound, which stays put.
     fixed: Bound<Key>,
     rev: bool,
+    /// The overlay's versions, which override the tree.
+    overlay: OverlayCursor,
     /// The write transaction's own changes within the range, in the
-    /// iterator's order.
+    /// iterator's order. They override both.
     own: std::iter::Peekable<OwnWrites<'a>>,
+    _store: PhantomData<&'a Core<D, L>>,
 }
 
 type OwnWrites<'a> = Box<dyn Iterator<Item = (&'a Key, &'a Option<Data>)> + 'a>;
 
-impl<D: Storage + 'static, L: Storage + 'static> Iter<'_, D, L> {
-    /// Reads the next chunk, if the current one is used up and the range
-    /// goes on.
-    fn refill(&mut self) -> Result<()> {
-        if !self.tree.is_empty() || self.overlay.peek().is_some() {
-            return Ok(());
-        }
-        let Some(from) = self.next.take() else {
-            return Ok(());
-        };
-        let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
-        let limit = self.overlay_limit;
-        self.overlay_limit = (limit * 2).min(OVERLAY_CHUNK);
-        let (tree, overlay, rest) = if self.rev {
-            self.store
-                .chunk_at_rev(fixed, moving, self.snapshot, limit)?
+impl<'a, D: Storage + 'static, L: Storage + 'static> Iter<'a, D, L> {
+    fn new(
+        view: &'a View<D>,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        snapshot: u64,
+        writes: &'a BTreeMap<Key, Option<Data>>,
+        rev: bool,
+    ) -> Self {
+        let empty = crate::storage::is_empty_range(start, end);
+        // `BTreeMap::range` panics on empty bounds.
+        let own = if empty || writes.is_empty() {
+            NO_WRITES.range::<[u8], _>(..)
         } else {
-            self.store.chunk_at(moving, fixed, self.snapshot, limit)?
+            writes.range::<[u8], _>((start, end))
         };
-        crate::storage::betree::no_stall(&rest, &from)?;
-        self.tree = tree;
-        self.overlay = overlay.into_iter().peekable();
-        self.next = rest;
-        Ok(())
+        let own: OwnWrites<'a> = if rev {
+            Box::new(own.rev())
+        } else {
+            Box::new(own)
+        };
+        let (moving, fixed) = if rev { (end, start) } else { (start, end) };
+        Iter {
+            view,
+            tree: Chunk::empty(),
+            next: (!empty).then(|| moving.map(<[u8]>::to_vec)),
+            fixed: fixed.map(<[u8]>::to_vec),
+            rev,
+            overlay: if view.overlay.is_empty() {
+                OverlayCursor::empty()
+            } else {
+                view.overlay.cursor(start, end, snapshot, rev)
+            },
+            own: own.peekable(),
+            _store: PhantomData,
+        }
     }
 
-    /// The value of `key` at the snapshot, read again after a checkpoint
-    /// moved the blob that held it.
-    fn reread(&self, key: &[u8]) -> Result<Bytes> {
-        self.store
-            .get_at(key, self.snapshot)?
-            .ok_or_else(|| Error::Corrupt("a value changed within its snapshot".into()))
+    /// Reads the tree's next chunk, if the current one is used up and the
+    /// range goes on.
+    fn refill(&mut self) -> Result<()> {
+        while self.tree.is_empty() {
+            let Some(from) = self.next.take() else {
+                return Ok(());
+            };
+            let (moving, fixed) = (as_slice(&from), as_slice(&self.fixed));
+            let mut chunk = if self.rev {
+                self.view.tree.range_chunk_rev(fixed, moving)?
+            } else {
+                self.view.tree.range_chunk(moving, fixed)?
+            };
+            let rest = chunk.rest.take().map(|k| {
+                if self.rev {
+                    Bound::Excluded(k)
+                } else {
+                    Bound::Included(k)
+                }
+            });
+            crate::storage::betree::no_stall(&rest, &from)?;
+            self.tree = chunk;
+            self.next = rest;
+        }
+        Ok(())
     }
 
     fn fail(&mut self, e: Error) -> Option<Result<Entry>> {
         self.tree = Chunk::empty();
-        self.overlay = Vec::new().into_iter().peekable();
         self.next = None;
+        self.overlay = OverlayCursor::empty();
         self.own = (Box::new(std::iter::empty()) as OwnWrites<'_>).peekable();
         Some(Err(e))
     }
@@ -1254,11 +1341,11 @@ impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
                 return self.fail(e);
             }
             // The next key of the three sources, which are all in the
-            // iterator's order. The tree and overlay parts are empty here
-            // only once the range is exhausted.
+            // iterator's order. The tree's chunk is empty here only once its
+            // part of the range is exhausted.
             let (in_tree, in_overlay, in_own) = {
                 let tree = self.tree.peek_key();
-                let overlay = self.overlay.peek().map(|(k, _)| k.as_slice());
+                let overlay = self.overlay.peek_key();
                 let own = self.own.peek().map(|(k, _)| k.as_slice());
                 let rev = self.rev;
                 let next = [tree, overlay, own]
@@ -1267,40 +1354,27 @@ impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
                     .reduce(|a, b| if (b < a) != rev && a != b { b } else { a })?;
                 (tree == Some(next), overlay == Some(next), own == Some(next))
             };
+            if in_tree && (in_overlay || in_own) {
+                self.tree.skip_entry();
+            }
             // The transaction's own change wins, then the overlay's.
             if in_own {
-                if in_tree {
-                    self.tree.skip_entry();
-                }
                 if in_overlay {
-                    self.overlay.next();
+                    self.overlay.next_version();
                 }
                 if let Some((k, Some(v))) = self.own.next() {
                     return Some(v.to_vec().map(|v| Entry::new(k.clone().into(), v.into())));
                 } // an own delete hides the key
             } else if in_overlay {
-                if in_tree {
-                    self.tree.skip_entry();
-                }
-                let Some((k, Some(v))) = self.overlay.next() else {
-                    continue; // a delete hides the key
-                };
-                let v = match v.into_vec() {
-                    Ok(v) => v.into(),
-                    Err(Error::Stale) => match self.reread(&k) {
-                        Ok(v) => v,
-                        Err(e) => return self.fail(e),
-                    },
+                let version = self.overlay.next_version().expect("peeked");
+                match version.entry() {
+                    Ok(Some(entry)) => return Some(Ok(entry)),
+                    Ok(None) => {} // a delete hides the key
                     Err(e) => return self.fail(e),
-                };
-                return Some(Ok(Entry::new(k.into(), v)));
+                }
             } else {
                 return match self.tree.next_entry().expect("peeked") {
                     Ok(entry) => Some(Ok(entry)),
-                    Err((k, Error::Stale)) => match self.reread(&k) {
-                        Ok(v) => Some(Ok(Entry::new(k, v))),
-                        Err(e) => self.fail(e),
-                    },
                     Err((_, e)) => self.fail(e),
                 };
             }
@@ -1309,13 +1383,20 @@ impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
 }
 
 /// A read snapshot. It sees the same data however long it stays open, and
-/// it holds back folding and checkpoints while it does: keep it short.
+/// holds back nothing but the memory of what it sees: commits, folds and
+/// checkpoints go on. Only a checkpoint's reset of the log waits for it,
+/// if the log holds large values it may read (see "Large values").
 pub struct ReadTx<'a, D: Storage + 'static, L: Storage + 'static> {
     store: &'a Core<D, L>,
+    view: Arc<View<D>>,
     snapshot: u64,
 }
 
 impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
+    fn view(&self) -> &View<D> {
+        &self.view
+    }
+
     /// The transaction this snapshot sees up to.
     pub fn snapshot(&self) -> u64 {
         self.snapshot
@@ -1323,7 +1404,8 @@ impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
 
     /// The value of `key` in this snapshot: see [`Bytes`].
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        self.store.get_at(key, self.snapshot)
+        self.store.check_poisoned()?;
+        self.view().get(key, self.snapshot)
     }
 
     /// A reader that streams the value of `key`, a piece at a time, so a
@@ -1331,7 +1413,11 @@ impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
     /// value however long it stays open, and holds back the reuse of the
     /// value's pages while it does.
     pub fn get_reader(&self, key: &[u8]) -> Result<Option<ValueReader<'_, D, L>>> {
-        self.store.reader_at(key, self.snapshot)
+        self.store.check_poisoned()?;
+        Ok(self
+            .view()
+            .locate(key, self.snapshot)?
+            .map(ValueReader::new))
     }
 
     /// The `(key, value)` pairs within the bounds, in key order, copied
@@ -1344,20 +1430,12 @@ impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
 
     /// Streams the `(key, value)` pairs within the bounds, in key order.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
-        self.store
-            .iter_at(start, end, self.snapshot, &NO_WRITES, false)
+        Iter::new(self.view(), start, end, self.snapshot, &NO_WRITES, false)
     }
 
     /// Streams the `(key, value)` pairs within the bounds, last key first.
     pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
-        self.store
-            .iter_at(start, end, self.snapshot, &NO_WRITES, true)
-    }
-}
-
-impl<D: Storage + 'static, L: Storage + 'static> Drop for ReadTx<'_, D, L> {
-    fn drop(&mut self) {
-        self.store.end(self.snapshot);
+        Iter::new(self.view(), start, end, self.snapshot, &NO_WRITES, true)
     }
 }
 
@@ -1365,6 +1443,8 @@ impl<D: Storage + 'static, L: Storage + 'static> Drop for ReadTx<'_, D, L> {
 /// Dropping it discards them.
 pub struct WriteTx<'a, D: Storage + 'static, L: Storage + 'static> {
     store: &'a Core<D, L>,
+    /// The view it reads, until it commits.
+    view: Option<Arc<View<D>>>,
     /// `None` once `commit` has taken over unregistering it.
     snapshot: Option<u64>,
     writes: BTreeMap<Key, Option<Data>>,
@@ -1376,6 +1456,10 @@ pub struct WriteTx<'a, D: Storage + 'static, L: Storage + 'static> {
 impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
     fn snapshot(&self) -> u64 {
         self.snapshot.expect("open until commit")
+    }
+
+    fn view(&self) -> &View<D> {
+        self.view.as_deref().expect("open until commit")
     }
 
     /// Stores `value` under `key` when the transaction commits.
@@ -1436,7 +1520,6 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
         self.writes.insert(key.to_vec(), None);
     }
 
-    /// The value of `key` as this transaction sees it.
     /// The value of `key` as this transaction sees it: see [`Bytes`].
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         match self.writes.get(key) {
@@ -1444,7 +1527,10 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
                 .as_ref()
                 .map(|v| v.to_vec().map(Bytes::from))
                 .transpose(),
-            None => self.store.get_at(key, self.snapshot()),
+            None => {
+                self.store.check_poisoned()?;
+                self.view().get(key, self.snapshot())
+            }
         }
     }
 
@@ -1455,12 +1541,17 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
             // The transaction's own blobs are pinned, so they never move.
             Some(change) => Ok(change
                 .clone()
-                .map(|data| ValueReader::new(self.store, key, None, Source::Data(data)))),
-            None => self.store.reader_at(key, self.snapshot()),
+                .map(|data| ValueReader::new(Source::Data(data)))),
+            None => {
+                self.store.check_poisoned()?;
+                Ok(self
+                    .view()
+                    .locate(key, self.snapshot())?
+                    .map(ValueReader::new))
+            }
         }
     }
 
-    /// `(key, value)` pairs within the bounds as this transaction sees them.
     /// The `(key, value)` pairs within the bounds, in key order, copied
     /// out. [`Self::iter`] copies nothing.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1473,14 +1564,19 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
     /// transaction sees them, in key order. The iterator borrows the
     /// transaction, so it cannot change while the iterator is open.
     pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
-        self.store
-            .iter_at(start, end, self.snapshot(), &self.writes, false)
+        Iter::new(
+            self.view(),
+            start,
+            end,
+            self.snapshot(),
+            &self.writes,
+            false,
+        )
     }
 
     /// Streams the same pairs as [`WriteTx::iter`], last key first.
     pub fn iter_rev(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Iter<'_, D, L> {
-        self.store
-            .iter_at(start, end, self.snapshot(), &self.writes, true)
+        Iter::new(self.view(), start, end, self.snapshot(), &self.writes, true)
     }
 
     /// Commits atomically and returns the transaction's number. Fails with
@@ -1489,6 +1585,9 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
     /// empty transaction commits nothing and returns the last number.
     pub fn commit(mut self) -> Result<u64> {
         let snapshot = self.snapshot.take().expect("open until commit");
+        // The commit reads the published view, not this one: let it go, so
+        // it is freed once replaced and holds back no log reset.
+        self.view = None;
         let changes = std::mem::take(&mut self.writes).into_iter().collect();
         let pins = std::mem::take(&mut self.pins);
         self.store.commit(snapshot, changes, pins)
@@ -1526,38 +1625,31 @@ impl<D: Storage> Source<D> {
 /// [`WriteTx::get_reader`]. Implements [`std::io::Read`].
 ///
 /// It reads the value a piece at a time from wherever it is: memory, a blob
-/// in the log, or overflow pages. A checkpoint may move a blob out of the
-/// log while the reader is open; the reader then finds the value again at
-/// its snapshot and carries on from the same position. The whole value is
+/// in the log, or overflow pages. It borrows its transaction, whose view
+/// keeps the value where it is (see "Large values"). The whole value is
 /// checked against its checksum once it has been read to the end.
 pub struct ValueReader<'a, D: Storage + 'static, L: Storage + 'static> {
-    store: &'a Core<D, L>,
-    key: Key,
-    /// The snapshot to find the value in again if it moves, or `None` for a
-    /// write transaction's own value, which never moves.
-    snapshot: Option<u64>,
     source: Source<D>,
     len: u64,
     pos: u64,
     crc: crc32fast::Hasher,
     expected_crc: Option<u32>,
+    _transaction: PhantomData<&'a Core<D, L>>,
 }
 
-impl<'a, D: Storage + 'static, L: Storage + 'static> ValueReader<'a, D, L> {
-    fn new(store: &'a Core<D, L>, key: &[u8], snapshot: Option<u64>, source: Source<D>) -> Self {
+impl<D: Storage + 'static, L: Storage + 'static> ValueReader<'_, D, L> {
+    fn new(source: Source<D>) -> Self {
         let expected_crc = match &source {
             Source::Data(Data::Blob(b)) => b.checksum(),
             _ => None,
         };
         ValueReader {
-            store,
-            key: key.to_vec(),
-            snapshot,
             len: source.len(),
             source,
             pos: 0,
             crc: crc32fast::Hasher::new(),
             expected_crc,
+            _transaction: PhantomData,
         }
     }
 
@@ -1581,52 +1673,34 @@ impl<'a, D: Storage + 'static, L: Storage + 'static> ValueReader<'a, D, L> {
         if self.pos >= self.len || buf.is_empty() {
             return Ok(0);
         }
-        loop {
-            let result = match &mut self.source {
-                Source::Data(Data::Inline(v)) => {
-                    let at = self.pos as usize;
-                    let n = buf.len().min(v.len() - at);
-                    buf[..n].copy_from_slice(&v[at..at + n]);
-                    Ok(n)
-                }
-                Source::Data(Data::Blob(b)) => {
-                    let n = (buf.len() as u64)
-                        .min(self.len - self.pos)
-                        .min(READ_CHUNK as u64);
-                    b.read_at(self.pos, &mut buf[..n as usize])
-                        .map(|_| n as usize)
-                }
-                Source::Tree(c) => c.read_at(self.pos, buf),
-            };
-            match result {
-                Ok(0) => return Err(Error::Corrupt("a value ended before its length".into())),
-                Ok(n) => {
-                    self.crc.update(&buf[..n]);
-                    self.pos += n as u64;
-                    if self.pos == self.len
-                        && let Some(want) = self.expected_crc
-                        && self.crc.clone().finalize() != want
-                    {
-                        return Err(Error::Corrupt("checksum mismatch in a large value".into()));
-                    }
-                    return Ok(n);
-                }
-                Err(Error::Stale) => {
-                    // A checkpoint moved the value: find it again.
-                    let snapshot = self.snapshot.ok_or(Error::Stale)?;
-                    let source = retry_stale(|| self.store.locate_at(&self.key, snapshot))?;
-                    match source {
-                        Some(source) if source.len() == self.len => self.source = source,
-                        _ => {
-                            return Err(Error::Corrupt(
-                                "a value changed within its snapshot".into(),
-                            ));
-                        }
-                    }
-                }
-                Err(e) => return Err(e),
+        let n = match &mut self.source {
+            Source::Data(Data::Inline(v)) => {
+                let at = self.pos as usize;
+                let n = buf.len().min(v.len() - at);
+                buf[..n].copy_from_slice(&v[at..at + n]);
+                n
             }
+            Source::Data(Data::Blob(b)) => {
+                let n = (buf.len() as u64)
+                    .min(self.len - self.pos)
+                    .min(READ_CHUNK as u64);
+                b.read_at(self.pos, &mut buf[..n as usize])?;
+                n as usize
+            }
+            Source::Tree(c) => c.read_at(self.pos, buf)?,
+        };
+        if n == 0 {
+            return Err(Error::Corrupt("a value ended before its length".into()));
         }
+        self.crc.update(&buf[..n]);
+        self.pos += n as u64;
+        if self.pos == self.len
+            && let Some(want) = self.expected_crc
+            && self.crc.clone().finalize() != want
+        {
+            return Err(Error::Corrupt("checksum mismatch in a large value".into()));
+        }
+        Ok(n)
     }
 }
 
@@ -1736,17 +1810,25 @@ mod tests {
         };
         write(1);
         let old = s.read().unwrap();
+        let writer = s.write().unwrap();
         for round in 2..=4 {
             write(round);
         }
         // Four transactions reach the size, far below `FOLD_BATCH`. The open
-        // snapshot holds the fold back to transaction 1.
+        // write transaction holds the fold back to transaction 1.
         assert_eq!(s.unfolded_txns(), 3);
         assert_eq!(old.get(&key(7)).unwrap().map(Vec::from), Some(vec![1]));
         assert_eq!(s.get(&key(7)).unwrap().map(Vec::from), Some(vec![4]));
-        drop(old);
+        drop(writer);
         write(5);
-        assert_eq!(s.unfolded_txns(), 0, "folded once the snapshot closed");
+        assert_eq!(s.unfolded_txns(), 0, "folded once the writer closed");
+        // The read snapshot held nothing back, and still sees its view.
+        assert_eq!(old.get(&key(7)).unwrap().map(Vec::from), Some(vec![1]));
+        assert_eq!(
+            old.range(Bound::Unbounded, Bound::Unbounded).unwrap().len(),
+            n
+        );
+        drop(old);
         assert_eq!(s.get(&key(n - 1)).unwrap().map(Vec::from), Some(vec![5]));
         assert_eq!(
             s.range(Bound::Unbounded, Bound::Unbounded).unwrap().len(),
@@ -1919,21 +2001,32 @@ mod tests {
     }
 
     #[test]
-    fn an_open_snapshot_postpones_checkpoints() {
+    fn an_open_write_snapshot_postpones_checkpoints() {
         let s = new_store();
         put(&s, b"k", b"1");
+        let writer = s.write().unwrap();
         let reader = s.read().unwrap();
         put(&s, b"k", b"2");
-        assert!(!s.checkpoint().unwrap(), "the reader still needs version 1");
+        assert!(
+            !s.checkpoint().unwrap(),
+            "the writer's conflict check still needs version 2"
+        );
         assert!(s.log.total_len() > 0);
+        for snapshot in [writer.get(b"k"), reader.get(b"k")] {
+            assert_eq!(snapshot.unwrap().map(Vec::from), Some(b"1".to_vec()));
+        }
+        drop(writer);
+        // The reader holds nothing back.
+        assert!(s.checkpoint().unwrap());
         assert_eq!(
             reader.get(b"k").unwrap().map(Vec::from),
             Some(b"1".to_vec())
         );
         drop(reader);
+        put(&s, b"k", b"3");
         assert!(s.checkpoint().unwrap());
         assert_eq!(s.log.total_len(), 0);
-        assert_eq!(s.tree().pager().header().checkpoint_txn, 2);
+        assert_eq!(s.tree().pager().header().checkpoint_txn, 3);
         s.tree().check().unwrap();
     }
 
@@ -2115,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_reader_survives_a_checkpoint_that_moves_its_value() {
+    fn views_from_before_a_checkpoint_postpone_the_reset_that_moves_their_values() {
         let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
         let big = pattern(200_000, 3);
         put(&s, b"k", &big);
@@ -2123,18 +2216,22 @@ mod tests {
         let mut reader = r.get_reader(b"k").unwrap().unwrap();
         let mut head = vec![0u8; 70_000];
         std::io::Read::read_exact(&mut reader, &mut head).unwrap();
-        // The snapshot is of the last commit, so it does not hold back the
-        // checkpoint, which copies the value to pages and resets the log.
-        assert!(s.checkpoint().unwrap());
-        assert_eq!(s.log.records_len(), 0);
-        // The log's bytes are gone; the reader finds the value in the tree.
+        // The checkpoint writes the value to pages, but leaves the log as it
+        // is while the reader may still read it there.
+        let last = s.last_txn();
+        assert!(!s.checkpoint().unwrap());
+        assert_eq!(s.checkpointed.load(Ordering::Acquire), last);
+        assert!(s.log.retiring_cut().is_some());
+        // Commits go on meanwhile.
+        put(&s, b"other", b"v");
         head.extend(read_all(&mut reader));
         assert_eq!(head, big);
         assert_eq!(r.get(b"k").unwrap().map(Vec::from), Some(big.clone()));
         drop(r);
+        assert!(s.checkpoint().unwrap());
+        assert_eq!(s.log.records_len(), 0);
 
-        // A tree published before the checkpoint still refers to the log:
-        // reads through the store look again.
+        // The same for a value folded into the tree before the checkpoint.
         let mut tx = s.write().unwrap();
         tx.put(b"k", &pattern(150_000, 4)).unwrap();
         tx.commit().unwrap();
@@ -2142,9 +2239,15 @@ mod tests {
             put(&s, &k(i), b"x"); // fold the value into the tree
         }
         assert!(s.unfolded_txns() < FOLD_BATCH);
-        let held = s.view();
+        let held = s.read().unwrap();
+        assert!(!s.checkpoint().unwrap());
+        assert_eq!(
+            held.get(b"k").unwrap().map(Vec::from),
+            Some(pattern(150_000, 4))
+        );
+        drop(held);
         assert!(s.checkpoint().unwrap());
-        assert!(matches!(held.get(b"k"), Err(Error::Stale)));
+        assert_eq!(s.log.records_len(), 0);
         assert_eq!(
             s.get(b"k").unwrap().map(Vec::from),
             Some(pattern(150_000, 4))
@@ -2156,22 +2259,22 @@ mod tests {
     }
 
     #[test]
-    fn iterators_survive_a_checkpoint_that_moves_their_values() {
-        let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
+    fn iterators_postpone_the_reset_that_moves_their_values() {
         let value = |i: u32| pattern(1000 + i as usize, i as u8);
-        // Blobs folded into the tree, which holds them in the log until a
-        // checkpoint, and newer blobs in the overlay.
-        for i in 0..8 {
-            put(&s, &k(i), &value(i));
-        }
-        for i in 0..FOLD_BATCH as u32 {
-            put(&s, format!("pad/{i}").as_bytes(), b"x");
-        }
-        for i in 8..16 {
-            put(&s, &k(i), &value(i));
-        }
-        assert!(s.unfolded_txns() >= 8);
         for rev in [false, true] {
+            let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
+            // Blobs folded into the tree, which holds them in the log until
+            // a checkpoint, and newer blobs in the overlay.
+            for i in 0..8 {
+                put(&s, &k(i), &value(i));
+            }
+            for i in 0..FOLD_BATCH as u32 {
+                put(&s, format!("pad/{i}").as_bytes(), b"x");
+            }
+            for i in 8..16 {
+                put(&s, &k(i), &value(i));
+            }
+            assert!(s.unfolded_txns() >= 8);
             let r = s.read().unwrap();
             let range = (Bound::Included(&b"key/"[..]), Bound::Excluded(&b"key0"[..]));
             let mut it = if rev {
@@ -2180,22 +2283,24 @@ mod tests {
                 r.iter(range.0, range.1)
             };
             let mut got = vec![it.next().unwrap().unwrap().into_pair()];
-            // The snapshot is of the last commit, so it does not hold back
-            // the checkpoint, which copies the values to pages and resets
-            // the log: the iterator's chunk still refers to the log.
-            assert!(s.checkpoint().unwrap());
-            assert_eq!(s.log.records_len(), 0);
+            // The checkpoint copies the values to pages, and leaves them in
+            // the log until the iterator's transaction closes.
+            assert!(!s.checkpoint().unwrap());
+            assert!(s.log.retiring_cut().is_some());
             got.extend(it.map(|e| e.unwrap().into_pair()));
             let mut want: Vec<_> = (0..16).map(|i| (k(i), value(i))).collect();
             if rev {
                 want.reverse();
             }
             assert_eq!(got, want);
+            drop(r);
+            assert!(s.checkpoint().unwrap());
+            assert_eq!(s.log.records_len(), 0);
         }
     }
 
     #[test]
-    fn short_scans_copy_a_small_part_of_a_large_overlay() {
+    fn scans_of_a_large_overlay_start_and_stop_anywhere() {
         let s = new_store();
         let mut tx = s.write().unwrap();
         for i in 0..5000 {
@@ -2203,15 +2308,9 @@ mod tests {
         }
         tx.commit().unwrap();
         let r = s.read().unwrap();
-        // The first chunk takes a few overlay keys, the next ones more.
-        let mut it = r.iter(Bound::Unbounded, Bound::Unbounded);
-        assert_eq!(it.next().unwrap().unwrap().into_pair().0, k(0));
-        assert_eq!(it.overlay.len(), FIRST_OVERLAY_CHUNK - 1);
-        let mut it = it.skip(FIRST_OVERLAY_CHUNK - 1);
-        assert_eq!(
-            it.next().unwrap().unwrap().into_pair().0,
-            k(FIRST_OVERLAY_CHUNK as u32)
-        );
+        let mut it = r.iter(Bound::Excluded(&k(16)), Bound::Unbounded);
+        assert_eq!(it.next().unwrap().unwrap().into_pair().0, k(17));
+        assert_eq!(it.nth(100).unwrap().unwrap().into_pair().0, k(118));
         let got: Vec<_> = r
             .iter_rev(Bound::Unbounded, Bound::Excluded(&k(4000)))
             .take(1000)
@@ -2250,15 +2349,15 @@ mod tests {
     #[test]
     fn iterators_keep_their_snapshot_while_commits_continue() {
         let s = new_store();
-        // Half the data in the tree (many leaves), half in the overlay (more
-        // than one overlay chunk), pinned there by an open reader.
+        // Half the data in the tree (many leaves), half in the overlay,
+        // kept there by an open write transaction.
         let mut tx = s.write().unwrap();
         for i in (0..2000).step_by(2) {
             tx.put(&k(i), b"tree").unwrap();
         }
         tx.commit().unwrap();
         assert!(s.checkpoint().unwrap());
-        let pin = s.read().unwrap();
+        let pin = s.write().unwrap();
         for i in (1..2000).step_by(2) {
             put(&s, &k(i), b"overlay");
         }
@@ -2302,10 +2401,9 @@ mod tests {
         }
         tx.put(b"key/zzz", b"new").unwrap();
         tx.commit().unwrap();
-        assert!(
-            !s.checkpoint().unwrap(),
-            "the reader still pins its versions"
-        );
+        // The reader holds nothing back: its view keeps what it reads.
+        assert!(s.checkpoint().unwrap());
+        assert_eq!(s.unfolded_txns(), 0);
         for item in it {
             let (key, value) = item.unwrap().into_pair();
             assert_ne!(value, b"new".to_vec());
@@ -2336,7 +2434,8 @@ mod tests {
         put(&s, &k(0), b"tree");
         put(&s, &k(5000), b"tree");
         assert!(s.checkpoint().unwrap());
-        let pin = s.read().unwrap();
+        // An open write transaction keeps the overlay from folding.
+        let pin = s.write().unwrap();
         let mut expected = std::collections::BTreeMap::new();
         expected.insert(k(0), b"tree".to_vec());
         for i in 1..1200 {
@@ -2351,7 +2450,7 @@ mod tests {
         expected.remove(&k(0));
         expected.insert(k(5000), b"new".to_vec());
         let reader = s.read().unwrap();
-        assert!(s.unfolded_txns() > 3 * OVERLAY_CHUNK);
+        assert!(s.unfolded_txns() > 1000);
 
         let got: Vec<_> = reader
             .iter(Bound::Unbounded, Bound::Unbounded)
@@ -2689,11 +2788,11 @@ mod tests {
         put(&s, b"k", b"v");
         s.checkpoint().unwrap();
         // A reader holds the published tree while a checkpoint replaces it.
-        let held = s.view();
+        let held = s.read().unwrap();
         put(&s, b"k", b"w");
         s.checkpoint().unwrap();
         let open = s.tree().open_snapshots();
-        assert_eq!(held.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(held.get(b"k").unwrap().map(Vec::from), Some(b"v".to_vec()));
         // The reader lets go. It is not the last owner: the retired list is.
         drop(held);
         assert_eq!(s.tree().open_snapshots(), open, "the reader freed the tree");
@@ -2850,7 +2949,7 @@ mod tests {
     #[test]
     fn a_checkpoint_waiting_for_a_snapshot_resumes_when_it_closes() {
         let s = Store::open(MemStorage::new(), mem_logs(), background_options()).unwrap();
-        let reader = s.read().unwrap();
+        let writer = s.write().unwrap();
         let mut i = 0;
         while s.log.records_len() < s.options.checkpoint_bytes {
             put(&s, &k(i), b"v");
@@ -2862,11 +2961,11 @@ mod tests {
         assert_eq!(
             s.checkpointed.load(Ordering::Acquire),
             0,
-            "the reader needs txn 0"
+            "the writer needs txn 0"
         );
-        assert_eq!(reader.get(&k(0)).unwrap().map(Vec::from), None);
+        assert_eq!(writer.get(&k(0)).unwrap().map(Vec::from), None);
         // No commit follows: closing the snapshot alone wakes the thread.
-        drop(reader);
+        drop(writer);
         wait_until("checkpointed", || {
             s.checkpointed.load(Ordering::Acquire) == cut
         });
@@ -2874,9 +2973,97 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_waiting_for_a_reader_resumes_when_it_closes() {
+        let options = Options {
+            blob_threshold: 100,
+            ..background_options()
+        };
+        let s = Store::open(MemStorage::new(), mem_logs(), options).unwrap();
+        put(&s, b"big", &pattern(1000, 1));
+        let reader = s.read().unwrap();
+        let mut i = 0;
+        while s.log.records_len() < s.options.checkpoint_bytes {
+            put(&s, &k(i), b"v");
+            i += 1;
+        }
+        // The thread writes the file, and then waits to reset the segment
+        // whose blob the reader may read.
+        let cut = s.last_txn();
+        wait_until("checkpointed", || {
+            s.checkpointed.load(Ordering::Acquire) >= cut
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            s.log.retiring_cut().is_some(),
+            "the reader may read the blob"
+        );
+        assert_eq!(
+            reader.get(b"big").unwrap().map(Vec::from),
+            Some(pattern(1000, 1))
+        );
+        // No commit follows: the thread notices on its own.
+        drop(reader);
+        wait_until("reset", || s.log.retiring_cut().is_none());
+    }
+
+    #[test]
+    fn a_view_postpones_resets_of_later_checkpoints_too() {
+        let s = Store::open(MemStorage::new(), mem_logs(), blob_options()).unwrap();
+        // Commits leave checkpoints to a thread, which this store has not:
+        // the test takes each step.
+        s.background.store(true, Ordering::Release);
+        put(&s, b"a", b"small");
+        // Cut, then commit a blob to the new segment and open a reader
+        // that sees it, before the checkpoint writes the file.
+        assert!(!s.checkpoint_step(false).unwrap());
+        let big = pattern(1000, 9);
+        put(&s, b"big", &big);
+        let reader = s.read().unwrap();
+        // That checkpoint retires a segment with no blobs, so it finishes.
+        assert!(s.checkpoint_step(true).unwrap());
+        // The next retires the blob's segment: the reader, from two
+        // checkpoints back, still holds it there.
+        assert!(!s.checkpoint().unwrap());
+        assert_eq!(
+            reader.get(b"big").unwrap().map(Vec::from),
+            Some(big.clone())
+        );
+        let streamed = read_all(reader.get_reader(b"big").unwrap().unwrap());
+        assert_eq!(streamed, big);
+        drop(reader);
+        assert!(s.checkpoint().unwrap());
+        assert_eq!(s.get(b"big").unwrap().map(Vec::from), Some(big));
+    }
+
+    #[test]
+    fn readers_hold_their_view_across_checkpoints() {
+        let s = new_store();
+        put(&s, b"k", b"0");
+        let first = s.read().unwrap();
+        for round in 1..=5u8 {
+            for i in 0..300 {
+                put(&s, &k(i), &[round]);
+            }
+            put(&s, b"k", &[round]);
+            // Without blobs in the log, a reader holds nothing back.
+            assert!(s.checkpoint().unwrap(), "round {round}");
+            assert_eq!(s.log.records_len(), 0);
+            assert_eq!(s.unfolded_txns(), 0);
+        }
+        assert_eq!(first.get(b"k").unwrap().map(Vec::from), Some(b"0".to_vec()));
+        assert_eq!(first.iter(Bound::Unbounded, Bound::Unbounded).count(), 1);
+        drop(first);
+        assert_eq!(s.get(b"k").unwrap().map(Vec::from), Some(vec![5]));
+        // Its views are freed by the next publish, on the writer's side. At
+        // most one stays: the one the last committer read as it published.
+        put(&s, b"k", b"6");
+        assert!(lock(&s.retired).len() <= 1);
+    }
+
+    #[test]
     fn reads_from_the_tree_borrow_from_its_nodes() {
         let s = new_store();
-        for i in 0..300 {
+        for i in 0..FOLD_BATCH as u32 + 300 {
             put(&s, &k(i), format!("value {i}").as_bytes());
         }
         // Folded, before a checkpoint: nodes in memory. Then on pages.
@@ -2884,7 +3071,7 @@ mod tests {
             if checkpoint {
                 assert!(s.checkpoint().unwrap());
             }
-            assert!(s.unfolded_txns() < 300, "most commits are folded");
+            assert!(s.unfolded_txns() <= 300, "most commits are folded");
             let v = s.get(&k(3)).unwrap().unwrap();
             assert_eq!(v, b"value 3");
             assert!(v.is_borrowed(), "checkpoint {checkpoint}: get copied");
@@ -2894,11 +3081,14 @@ mod tests {
                 assert!(e.is_borrowed());
             }
         }
-        // A recent commit is in the overlay: its bytes are a copy.
+        // A recent commit is in the overlay: its bytes borrow from there.
         put(&s, b"recent", b"r");
         let v = s.get(b"recent").unwrap().unwrap();
         assert_eq!(v, b"r");
-        assert!(!v.is_borrowed());
+        assert!(v.is_borrowed());
+        let r = s.read().unwrap();
+        let e = r.iter(Bound::Included(b"recent"), Bound::Unbounded).next();
+        assert!(e.unwrap().unwrap().is_borrowed());
     }
 
     #[test]

@@ -221,6 +221,14 @@ impl<L: Storage + 'static> Segments<L> {
         Ok(true)
     }
 
+    /// True if the retiring segment may hold blobs, which
+    /// [`Segments::finish`] would move.
+    pub fn retiring_has_blobs(&self) -> bool {
+        let s = self.lock();
+        s.retiring
+            .is_some_and(|(segment, _)| self.logs[segment].has_blobs())
+    }
+
     /// Ends the checkpoint in progress, once the database file holds its
     /// cut: resets the retiring segment. Its blobs move, as a reset of the
     /// log moves them.
