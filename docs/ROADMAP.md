@@ -136,10 +136,18 @@ M2 builds on the read API, then the format changes, then the rest.
       log syncs per checkpoint 2 → 0, and none for 200 puts of 1 MiB
       (was 100). The four syncs took 11.8 of the 16.7 ms a checkpoint took
       on macOS after inserting 10,000 pairs; not re-measured there yet.
-- [ ] Write checkpoint pages in runs: allocate them contiguously and write
-      each run with one call. Today every page is its own write: 284 for
-      10,000 pairs (1.8 ms), and 256 per MiB of large value. One 1 MiB write
-      takes 232 µs, against 490 µs as 256 page writes.
+- [x] Write checkpoint pages in runs: one write call per run of
+      consecutive pages, up to 1 MiB (`Pager::write_pages`). The tree
+      encodes its nodes during the checkpoint and writes them all at the
+      end, sorted by id; overflow chains are read into a buffer laid out as
+      whole pages and written from it in place (`Pager::write_laid_out`),
+      so a 64 MiB value still peaks at about 1.5 MiB of heap; the free list
+      is written the same way. Allocation is unchanged (lowest free page
+      first), which gives long runs in a growing file and after freeing
+      whole chains. Page writes on the profiler: 284 → 3 for a checkpoint
+      of 10,000 pairs, 51,862 → 854 for 200 puts of 1 MiB. On macOS one
+      1 MiB write took 232 µs against 490 µs as 256 page writes; not
+      re-measured there yet.
 - [ ] One sync per checkpoint, with a checksum-verified commit (what redb
       calls 1PC+C): write the pages, a manifest of their ids and 128-bit
       hashes, and the header, then sync once. After an unclean shutdown,

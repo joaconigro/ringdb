@@ -1854,20 +1854,29 @@ impl<S: Storage> BeTree<S> {
         // Read whole pages' worth in chunks of about 1 MiB: one read per
         // page would cost a system call each for a value in the log.
         let per_read = (crate::storage::blob::READ_CHUNK / cap).max(1);
-        let mut chunk = Vec::new();
-        let mut page = vec![0u8; OVERFLOW_HEADER + cap];
+        // One buffer of whole pages per chunk. The chunk's data is read
+        // into its end, then each page's part moves forward to its place
+        // behind the page's link: every page adds a link and a checksum, so
+        // a part never moves past the start of the next one.
+        let page_size = self.pager.page_size();
+        let mut pages = Vec::new();
         for first in (0..count).step_by(per_read) {
-            let pages = per_read.min(count - first);
-            chunk.resize(pages * cap, 0);
-            value.read_at((first * cap) as u64, &mut chunk)?;
-            crc.update(&chunk);
-            for (j, data) in chunk.chunks(cap).enumerate() {
-                let i = first + j;
-                page[..OVERFLOW_HEADER]
-                    .copy_from_slice(&ids.get(i + 1).copied().unwrap_or(0).to_le_bytes());
-                page[OVERFLOW_HEADER..].copy_from_slice(data);
-                self.pager.write_page(ids[i], &page)?;
+            let n = per_read.min(count - first);
+            pages.resize(n * page_size, 0);
+            let data_at = n * (page_size - cap);
+            value.read_at((first * cap) as u64, &mut pages[data_at..])?;
+            crc.update(&pages[data_at..]);
+            for j in 0..n {
+                let page = j * page_size;
+                pages.copy_within(
+                    data_at + j * cap..data_at + (j + 1) * cap,
+                    page + OVERFLOW_HEADER,
+                );
+                let next = ids.get(first + j + 1).copied().unwrap_or(0);
+                pages[page..page + OVERFLOW_HEADER].copy_from_slice(&next.to_le_bytes());
             }
+            self.pager
+                .write_laid_out(&ids[first..first + n], &mut pages)?;
         }
         let tail = if tail_len > 0 {
             let mut rest = vec![0u8; tail_len];
@@ -2379,15 +2388,22 @@ impl<S: Storage> BeTree<S> {
             }
         }
         let mut written = Vec::new();
-        // On an error the pager is poisoned. The root may then be partly
-        // written, but every node keeps its contents either way.
+        // On an error the root may be partly written, but every node keeps
+        // its contents either way.
         let mut root = self.root.take();
         let result = match &mut root {
             Some(child) => self.write_child(child, &mut written),
             None => Ok(()),
         };
         self.root = root;
+        // The nodes are written last, in runs of consecutive pages, even
+        // after an error: the tree refers to them as pages now.
+        written.sort_unstable_by_key(|(id, _)| *id);
+        let flushed = self
+            .pager
+            .write_pages(written.iter().map(|(id, node)| (*id, &node.page[..])));
         result?;
+        flushed?;
         let root_id = match &self.root {
             Some(Child::Page(id)) => *id,
             Some(Child::Mem(_)) => unreachable!("write_child returns pages"),
@@ -2402,9 +2418,9 @@ impl<S: Storage> BeTree<S> {
         Ok(())
     }
 
-    /// Writes a node held in memory, its children first, to a new page, and
-    /// turns `child` into a reference to it. Committed nodes are left as they
-    /// are.
+    /// Encodes a node held in memory, its children first, for a new page,
+    /// and turns `child` into a reference to it. The page goes to `written`,
+    /// for the caller to write. Committed nodes are left as they are.
     ///
     /// Only a node whose contents change is copied, and only if a snapshot
     /// shares it: an internal node (its children become page ids) or one that
@@ -2441,7 +2457,6 @@ impl<S: Storage> BeTree<S> {
         }
         let id = self.pager.allocate();
         let page = node.encode();
-        self.pager.write_page(id, &page)?;
         *child = Child::Page(id);
         // Cached as readers read it: in place.
         written.push((id, Arc::new(PageNode::parse(id, page)?)));

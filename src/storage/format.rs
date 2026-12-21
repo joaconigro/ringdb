@@ -89,6 +89,8 @@ const CHECKSUM_LEN: usize = 4;
 const FREELIST_PAGE_HEADER: usize = 12;
 /// Size of the units that unit pages are split into.
 pub const UNIT_SIZE: usize = 512;
+/// The most bytes [`Pager::write_pages`] writes in one call.
+const WRITE_RUN_BYTES: usize = 1 << 20;
 
 /// The committed database state recorded in a header slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,16 +383,77 @@ impl<S: Storage> PageIo<S> {
         h.finalize()
     }
 
-    fn write_page(&self, id: PageId, payload: &[u8]) -> Result<()> {
-        self.check_poisoned()?;
+    /// Fills `page` (one page long) with `payload`, zero padding and the
+    /// checksum.
+    fn encode_page(&self, id: PageId, payload: &[u8], page: &mut [u8]) -> Result<()> {
         if payload.len() > self.payload_size() {
             return Err(Error::InvalidArgument("payload larger than a page"));
         }
-        let mut page = vec![0u8; self.page_size];
         page[..payload.len()].copy_from_slice(payload);
+        page[payload.len()..].fill(0);
         let (body, crc) = page.split_at_mut(self.payload_size());
         crc.copy_from_slice(&Self::page_crc(id, body).to_le_bytes());
-        self.mutate(|s| s.write_at(id * self.page_size as u64, &page))
+        Ok(())
+    }
+
+    fn write_page(&self, id: PageId, payload: &[u8]) -> Result<()> {
+        self.write_pages([(id, payload)])
+    }
+
+    /// Writes pages with one call per run of consecutive ids, of at most
+    /// [`WRITE_RUN_BYTES`]. Pages in increasing id order form the longest
+    /// runs.
+    fn write_pages<'a>(&self, pages: impl IntoIterator<Item = (PageId, &'a [u8])>) -> Result<()> {
+        self.check_poisoned()?;
+        let per_run = (WRITE_RUN_BYTES / self.page_size).max(1);
+        let mut run: Vec<u8> = Vec::new();
+        let mut first = 0;
+        for (id, payload) in pages {
+            let count = run.len() / self.page_size;
+            if count > 0 && (id != first + count as u64 || count == per_run) {
+                self.write_run(first, &run)?;
+                run.clear();
+            }
+            if run.is_empty() {
+                first = id;
+            }
+            let at = run.len();
+            run.resize(at + self.page_size, 0);
+            self.encode_page(id, payload, &mut run[at..])?;
+        }
+        if !run.is_empty() {
+            self.write_run(first, &run)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the pages laid out in `pages`, one page size each, to `ids`.
+    /// Each page holds its payload, padded; the checksum is filled in here.
+    /// One write call per run of consecutive ids.
+    fn write_laid_out(&self, ids: &[PageId], pages: &mut [u8]) -> Result<()> {
+        self.check_poisoned()?;
+        if pages.len() != ids.len() * self.page_size {
+            return Err(Error::InvalidArgument("one page per id"));
+        }
+        let payload = self.payload_size();
+        for (&id, page) in ids.iter().zip(pages.chunks_exact_mut(self.page_size)) {
+            let (body, crc) = page.split_at_mut(payload);
+            crc.copy_from_slice(&Self::page_crc(id, body).to_le_bytes());
+        }
+        let mut start = 0;
+        for end in 1..=ids.len() {
+            if end == ids.len() || ids[end] != ids[end - 1] + 1 {
+                let run = &pages[start * self.page_size..end * self.page_size];
+                self.write_run(ids[start], run)?;
+                start = end;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes whole, encoded pages starting at page `first`.
+    fn write_run(&self, first: PageId, pages: &[u8]) -> Result<()> {
+        self.mutate(|s| s.write_at(first * self.page_size as u64, pages))
     }
 
     fn unit_offset(&self, id: PageId, unit: u32) -> u64 {
@@ -1022,6 +1085,32 @@ impl<S: Storage> Pager<S> {
         self.io.write_page(id, payload)
     }
 
+    /// Writes several pages, like [`Pager::write_page`], with one write call
+    /// per run of consecutive ids (up to 1 MiB each). Give them in
+    /// increasing id order for the longest runs.
+    pub fn write_pages<'a>(
+        &self,
+        pages: impl IntoIterator<Item = (PageId, &'a [u8])>,
+    ) -> Result<()> {
+        let mut bad_id = Ok(());
+        let checked = pages.into_iter().map_while(|(id, payload)| {
+            bad_id = self.check_id(id);
+            bad_id.is_ok().then_some((id, payload))
+        });
+        self.io.write_pages(checked)?;
+        bad_id
+    }
+
+    /// Writes pages laid out one page size each in `pages`, the payload at
+    /// the start of each, to `ids`, filling in their checksums. Like
+    /// [`Pager::write_pages`], without copying them.
+    pub fn write_laid_out(&self, ids: &[PageId], pages: &mut [u8]) -> Result<()> {
+        for &id in ids {
+            self.check_id(id)?;
+        }
+        self.io.write_laid_out(ids, pages)
+    }
+
     /// Reads page `id` and verifies its checksum. Returns the payload.
     pub fn read_page(&self, id: PageId) -> Result<Vec<u8>> {
         self.check_poisoned()?;
@@ -1077,20 +1166,23 @@ impl<S: Storage> Pager<S> {
         entries.sort_unstable();
 
         // Write the chain. The loop above can end with one page more than
-        // strictly needed; that page is written with no entries.
-        let mut page = vec![0u8; self.payload_size()];
-        for (i, &id) in chain.iter().enumerate() {
-            let start = (i * capacity).min(entries.len());
-            let ids = &entries[start..(start + capacity).min(entries.len())];
-            let next = chain.get(i + 1).copied().unwrap_or(0);
-            page.fill(0);
-            page[0..8].copy_from_slice(&next.to_le_bytes());
-            page[8..12].copy_from_slice(&(ids.len() as u32).to_le_bytes());
-            for (slot, id) in page[FREELIST_PAGE_HEADER..].chunks_exact_mut(8).zip(ids) {
-                slot.copy_from_slice(&id.to_le_bytes());
-            }
-            self.write_page(id, &page)?;
-        }
+        // strictly needed; that page is written with no entries. Its pages
+        // were taken lowest first, so they are in increasing order.
+        let pages: Vec<Vec<u8>> = (0..chain.len())
+            .map(|i| {
+                let start = (i * capacity).min(entries.len());
+                let ids = &entries[start..(start + capacity).min(entries.len())];
+                let next = chain.get(i + 1).copied().unwrap_or(0);
+                let mut page = vec![0u8; FREELIST_PAGE_HEADER + 8 * ids.len()];
+                page[0..8].copy_from_slice(&next.to_le_bytes());
+                page[8..12].copy_from_slice(&(ids.len() as u32).to_le_bytes());
+                for (slot, id) in page[FREELIST_PAGE_HEADER..].chunks_exact_mut(8).zip(ids) {
+                    slot.copy_from_slice(&id.to_le_bytes());
+                }
+                page
+            })
+            .collect();
+        self.write_pages(chain.iter().copied().zip(pages.iter().map(Vec::as_slice)))?;
 
         // A page at the end can be allocated and freed in one transaction
         // without ever being written. The file must still cover every page
@@ -1549,6 +1641,58 @@ mod tests {
         ));
         // Nor is page 0.
         assert!(matches!(damaged(0b01, 0), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn pages_are_written_in_runs() {
+        use crate::storage::faulty::FaultyStorage;
+        let storage = FaultyStorage::new();
+        let mut p = Pager::create(&storage, MIN_PAGE_SIZE).unwrap();
+        let per_run = WRITE_RUN_BYTES / MIN_PAGE_SIZE as usize;
+        let ids: Vec<PageId> = (0..per_run + 10).map(|_| p.allocate()).collect();
+        let payload = |id: PageId| format!("page {id}").into_bytes();
+        // Two runs of consecutive ids, the second split at the run limit.
+        let mut chosen: Vec<PageId> = ids[..3].to_vec();
+        chosen.extend(&ids[5..]);
+        let payloads: Vec<_> = chosen.iter().map(|&id| payload(id)).collect();
+        let before = storage.ops();
+        p.write_pages(
+            chosen
+                .iter()
+                .copied()
+                .zip(payloads.iter().map(Vec::as_slice)),
+        )
+        .unwrap();
+        assert_eq!(storage.ops() - before, 3, "one write per run");
+        for &id in &chosen {
+            assert_eq!(
+                &p.read_page(id).unwrap()[..payload(id).len()],
+                &payload(id)[..]
+            );
+        }
+        // An id out of range fails, after writing the pages before it.
+        let end = p.page_count();
+        let bad = [(ids[3], &b"ok"[..]), (end, &b"no"[..])];
+        assert!(matches!(p.write_pages(bad), Err(Error::InvalidArgument(_))));
+        assert_eq!(&p.read_page(ids[3]).unwrap()[..2], b"ok");
+
+        // Laid out in place: checksums filled in, runs split at gaps.
+        let size = MIN_PAGE_SIZE as usize;
+        let laid: Vec<PageId> = vec![ids[0], ids[1], ids[4]];
+        let mut pages = vec![0u8; laid.len() * size];
+        for (page, &id) in pages.chunks_mut(size).zip(&laid) {
+            page[..payload(id).len()].copy_from_slice(&payload(id));
+        }
+        let before = storage.ops();
+        p.write_laid_out(&laid, &mut pages).unwrap();
+        assert_eq!(storage.ops() - before, 2);
+        for &id in &laid {
+            assert_eq!(
+                &p.read_page(id).unwrap()[..payload(id).len()],
+                &payload(id)[..]
+            );
+        }
+        assert!(p.write_laid_out(&laid, &mut pages[size..]).is_err());
     }
 
     #[test]

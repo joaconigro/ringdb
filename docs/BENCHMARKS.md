@@ -89,7 +89,8 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
   log (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
   values into pages and syncs. With 1 MiB puts that is a checkpoint every
   4 puts, at four syncs each (two since M1.5): 70% of the time. Each value is written twice
-  (to the log, then to pages, one write call per page), and overwriting a
+  (to the log, then to pages, one write call per page; per MiB since
+  M1.5), and overwriting a
   value first reads its old chain of pages to find which ones to free. A
   larger `checkpoint_bytes` spreads the syncs over more data.
 - **Large reads go a page at a time.** Getting a 1 MiB value takes 257

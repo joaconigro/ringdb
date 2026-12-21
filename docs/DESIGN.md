@@ -468,8 +468,8 @@ one version bump.
     new hash. redb commits this way by default ("1PC+C"). The two-sync
     commit stays as an option for untrusted input, since a non-cryptographic
     hash could in theory be forged by an attacker who controls crashes.
-  - Checkpoint pages are allocated in runs and written one run per call,
-    not one page per call.
+  - Checkpoint pages are written one run of consecutive pages per call,
+    not one page per call (done).
   - Checkpoints move to the background, on a second log segment, so commits
     never wait for one. Writers slow down if checkpoints fall behind.
 - **Large values are written twice and read a page at a time.** Today a
