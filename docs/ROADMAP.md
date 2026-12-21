@@ -122,12 +122,20 @@ M2 builds on the read API, then the format changes, then the rest.
 
 ### Commits and checkpoints
 
-- [ ] Checkpoints sync twice instead of four times. The log sync before a
-      checkpoint and the sync after the log reset protect nothing: recovery
+- [x] Checkpoints sync twice instead of four times: the database file's
+      pages, then its header. The log is no longer synced before a
+      checkpoint (except under `Durability::Full`, and there only for a
+      commit whose sync is still running), nor after its reset. Recovery
       skips log records the tree already holds, and records from before a
-      reset fail the new salt. The four syncs take 11.8 of the 16.7 ms a
-      checkpoint takes after inserting 10,000 pairs (each `F_FULLFSYNC`
-      costs about 3.4 ms). Extend the crash sweep in `tests/crash_store.rs`.
+      reset fail the new salt. With resets unsynced, two in a row could
+      tear the only durable log header, so a reset never writes the slot
+      known to be durable (`src/storage/log.rs`, "Resets"). The crash sweep
+      in `tests/crash_store.rs` adds back-to-back checkpoints and 16-byte
+      sectors, which tear a log header and catch a reset that ignores the
+      durable slot; a test there checks the sync counts. On the profiler:
+      log syncs per checkpoint 2 → 0, and none for 200 puts of 1 MiB
+      (was 100). The four syncs took 11.8 of the 16.7 ms a checkpoint took
+      on macOS after inserting 10,000 pairs; not re-measured there yet.
 - [ ] Write checkpoint pages in runs: allocate them contiguously and write
       each run with one call. Today every page is its own write: 284 for
       10,000 pairs (1.8 ms), and 256 per MiB of large value. One 1 MiB write

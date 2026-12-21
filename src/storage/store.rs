@@ -669,8 +669,24 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
         if self.log.is_pinned() {
             return Ok(false);
         }
-        self.log.sync_all()?;
-        self.publish_durable();
+        // The fold below takes only visible commits. The log needs no sync
+        // for the checkpoint's sake: recovery skips the records the
+        // checkpoint holds, and the reset's new salt fails the older ones.
+        match self.options.durability {
+            // Commits become visible once durable. A commit whose sync is
+            // still running has to finish it first; usually none is, and
+            // this syncs nothing.
+            Durability::Full => {
+                self.log.sync_all()?;
+                self.publish_durable();
+            }
+            // Commits are visible before they are durable, and the
+            // checkpoint makes them durable.
+            Durability::Batched(_) | Durability::NoSync => {
+                let inserted = self.inserted.load(Ordering::Acquire);
+                self.visible.fetch_max(inserted, Ordering::AcqRel);
+            }
+        }
         self.fold()?;
         if self.folded.load(Ordering::Acquire) < *last_txn {
             return Ok(false);

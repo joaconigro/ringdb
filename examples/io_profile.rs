@@ -254,12 +254,14 @@ fn insert_then_checkpoint() {
         let t = Instant::now();
         p.put_all(&pairs);
         commit += t.elapsed();
+        if round == rounds - 1 {
+            p.report("commit", before);
+        }
         let mid = p.snap();
         let t = Instant::now();
         assert!(p.db.checkpoint().unwrap());
         checkpoint += t.elapsed();
         if round == rounds - 1 {
-            p.report("commit", before);
             p.report("checkpoint", mid);
         }
     }

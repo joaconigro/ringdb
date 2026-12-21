@@ -4,6 +4,11 @@
 //!
 //! - under `Full` durability, the last acknowledged one or the one in flight;
 //! - under `NoSync`, any one from the last durable to the last attempted.
+//!
+//! Checkpoints sync the database file only: the log is not synced before
+//! one, nor after its reset. Under `NoSync` nothing syncs the log at all, so
+//! resets follow each other with no sync between them. The sweeps with
+//! explicit checkpoints add back-to-back ones, with no commit between them.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -67,7 +72,21 @@ struct Run {
     durable: u64,
 }
 
-fn workload(db: &FaultyStorage, log: &Arc<FaultyStorage>, durability: Durability) -> Run {
+/// How a workload checkpoints, besides when the log reaches
+/// `checkpoint_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checkpoints {
+    BySize,
+    /// Twice in a row after every fourth transaction.
+    Explicit,
+}
+
+fn workload(
+    db: &FaultyStorage,
+    log: &Arc<FaultyStorage>,
+    durability: Durability,
+    checkpoints: Checkpoints,
+) -> Run {
     let mut run = Run {
         models: vec![Model::new()],
         acked: 0,
@@ -101,6 +120,12 @@ fn workload(db: &FaultyStorage, log: &Arc<FaultyStorage>, durability: Durability
         }
         run.acked = n;
         run.durable = run.durable.max(store.durable_txn());
+        if checkpoints == Checkpoints::Explicit && n % 4 == 0 {
+            if store.checkpoint().is_err() || store.checkpoint().is_err() {
+                break;
+            }
+            run.durable = run.durable.max(store.durable_txn());
+        }
     }
     run
 }
@@ -172,20 +197,22 @@ fn check_recovery(
     );
 }
 
-fn sweep(durability: Durability) {
+fn sweep(durability: Durability, checkpoints: Checkpoints) {
     let total_ops = {
         let db = FaultyStorage::new();
         let log = Arc::new(db.on_same_disk());
-        let run = workload(&db, &log, durability);
+        let run = workload(&db, &log, durability, checkpoints);
         assert_eq!(run.acked, TXNS);
         db.ops()
     };
-    for sector in [512, 64] {
+    // 16-byte sectors can tear a log header (its 48 bytes fit in one sector
+    // of 64), which matters when resets follow each other unsynced.
+    for sector in [512, 64, 16] {
         for k in 0..=total_ops {
             let db = FaultyStorage::new().with_sector_size(sector);
             let log = Arc::new(db.on_same_disk());
             db.crash_after(k);
-            let run = workload(&db, &log, durability);
+            let run = workload(&db, &log, durability, checkpoints);
             let modes = [
                 (CrashMode::LoseUnsynced, CrashMode::LoseUnsynced),
                 (CrashMode::KeepUnsynced, CrashMode::KeepUnsynced),
@@ -196,7 +223,7 @@ fn sweep(durability: Durability) {
             .chain((0..6).map(|s| (CrashMode::Random(s), CrashMode::Random(s + 1000))));
             for (db_mode, log_mode) in modes {
                 let what = format!(
-                    "{durability:?}, sector {sector}, crash after op {k}, db {db_mode:?}, log {log_mode:?}"
+                    "{durability:?}, {checkpoints:?}, sector {sector}, crash after op {k}, db {db_mode:?}, log {log_mode:?}"
                 );
                 check_recovery(
                     db.crash_image(db_mode),
@@ -212,10 +239,42 @@ fn sweep(durability: Durability) {
 
 #[test]
 fn full_durability_keeps_every_acknowledged_commit() {
-    sweep(Durability::Full);
+    sweep(Durability::Full, Checkpoints::BySize);
 }
 
 #[test]
 fn no_sync_still_recovers_whole_transactions() {
-    sweep(Durability::NoSync);
+    sweep(Durability::NoSync, Checkpoints::BySize);
+}
+
+#[test]
+fn full_durability_survives_back_to_back_checkpoints() {
+    sweep(Durability::Full, Checkpoints::Explicit);
+}
+
+#[test]
+fn no_sync_survives_back_to_back_checkpoints() {
+    sweep(Durability::NoSync, Checkpoints::Explicit);
+}
+
+/// A checkpoint syncs the database file twice (its pages, then its header)
+/// and the log never, whatever the durability.
+#[test]
+fn checkpoints_sync_only_the_database_file() {
+    for durability in [Durability::Full, Durability::NoSync] {
+        let db = FaultyStorage::new();
+        let log = Arc::new(db.on_same_disk());
+        let store = Store::open(&db, log.clone(), options(durability)).unwrap();
+        for round in 0..3 {
+            let mut tx = store.write().unwrap();
+            tx.put(format!("k{round}").as_bytes(), b"v").unwrap();
+            tx.commit().unwrap();
+            for _ in 0..2 {
+                let (db_syncs, log_syncs) = (db.syncs(), log.syncs());
+                assert!(store.checkpoint().unwrap());
+                assert_eq!(db.syncs() - db_syncs, 2, "{durability:?}: database syncs");
+                assert_eq!(log.syncs() - log_syncs, 0, "{durability:?}: log syncs");
+            }
+        }
+    }
 }

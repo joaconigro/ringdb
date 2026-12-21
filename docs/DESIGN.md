@@ -250,7 +250,10 @@ own has no snapshot to look its target up in.
     writes them in one copy-on-write commit and records the last included
     transaction in the header. It runs when the log reaches a size threshold,
     on close, and after recovery. The log is then reset. A checkpoint syncs
-    four times today; M1.5 brings that to one (see "Performance plan").
+    twice, the data pages and then the header, and never the log; M1.5
+    brings that to one (see "Performance plan"). An unsynced reset never
+    writes the log header slot known to be durable, so a torn header
+    leaves the previous one.
   - The log grows in zero-filled chunks, so most appends don't change the
     file size and a durable commit costs one cheap `fdatasync`. On ext4 and
     NVMe that is about 7,000 durable commits/s, against 3,200 for committing
@@ -449,12 +452,12 @@ guarantee above: checksums verified on every read, copy-on-write, crash
 consistency, and no mmap. The changes to the file format ship together, as
 one version bump.
 
-- **Syncs dominate writes.** A checkpoint syncs four times: the log before
-  it starts, the data pages, the header, and the log after its reset. Only
+- **Syncs dominate writes.** A checkpoint synced four times: the log before
+  it started, the data pages, the header, and the log after its reset. Only
   the middle two order anything. Recovery skips log records the tree
   already holds, and records left from before a reset fail the new salt,
-  so the first and last syncs protect nothing: dropping them is the first
-  step. Then:
+  so the first and last syncs protected nothing. Dropping them was the
+  first step (done). Then:
   - **One sync, with a checksum-verified commit.** The pages, a manifest of
     their ids and 128-bit hashes, and the header are written and synced
     once. After an unclean shutdown, opening verifies the manifest's pages;

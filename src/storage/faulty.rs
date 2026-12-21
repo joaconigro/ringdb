@@ -60,6 +60,8 @@ struct State {
     failing_syncs: u32,
     /// Granularity of torn writes, in bytes.
     sector: usize,
+    /// Syncs of this file that succeeded.
+    syncs: u64,
 }
 
 /// The state every file on one simulated disk shares.
@@ -162,6 +164,7 @@ impl FaultyStorage {
                 pending: Vec::new(),
                 failing_syncs: 0,
                 sector,
+                syncs: 0,
             }),
             clock,
         }
@@ -199,6 +202,11 @@ impl FaultyStorage {
     /// far, on every file of this disk.
     pub fn ops(&self) -> u64 {
         self.clock().ops
+    }
+
+    /// Number of syncs of this file that succeeded so far.
+    pub fn syncs(&self) -> u64 {
+        self.lock().syncs
     }
 
     /// Arms a crash: the next `n` mutating operations succeed, and the one
@@ -316,6 +324,7 @@ impl Storage for FaultyStorage {
         }
         let sector = s.sector;
         apply(&mut s.durable, &pending, sector, None);
+        s.syncs += 1;
         Ok(())
     }
 }

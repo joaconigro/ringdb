@@ -21,8 +21,23 @@
 //!
 //! A header slot holds the magic, the format version, a `generation`, a
 //! random `salt`, the database id, the `base_txn` (records continue from
-//! `base_txn + 1`) and a CRC. A reset writes the next generation into the
-//! other slot, so a torn header write leaves the previous one readable.
+//! `base_txn + 1`) and a CRC. Opening takes the valid slot with the highest
+//! generation.
+//!
+//! # Resets
+//!
+//! A reset starts a new generation once a checkpoint holds every record: it
+//! writes the new header and truncates the log, and does **not** sync. Losing
+//! the reset in a crash is harmless. Recovery then finds the previous header,
+//! whose records the checkpoint already holds and skips. The next sync of the
+//! log, which any commit that needs durability makes, covers the header
+//! before the records behind it.
+//!
+//! Without that sync, two resets in a row could tear the only durable header,
+//! so a reset never writes over the slot known to be durable: it writes the
+//! other one, and keeps writing it until a sync makes it durable in turn.
+//! A crash then leaves either a header the log wrote since, or that durable
+//! one. Every header but the newest belongs to records a checkpoint holds.
 //!
 //! # Large values: blob records
 //!
@@ -412,6 +427,11 @@ struct LogState {
     /// The file size as far as appends are concerned: bytes up to here exist
     /// or are reserved for a blob.
     allocated: u64,
+    /// Where this generation's header is.
+    header_slot: u64,
+    /// The slot whose header is known to be on disk, if any: a reset must
+    /// not write over it. Unknown after opening, until the first sync.
+    durable_slot: Option<u64>,
     /// True while this generation's header is written, the file truncated
     /// behind it, and nothing appended since. Only then is the log known
     /// to hold no stale bytes.
@@ -445,13 +465,18 @@ impl<S: Storage> Log<S> {
         storage.write_at(slot_offset(header.generation), &header.encode())?;
         storage.set_size(RECORDS_START)?;
         storage.sync()?;
-        Ok(Log::with_state(
+        let log = Log::with_state(
             Log::share(storage, &header),
             header,
             RECORDS_START,
             RECORDS_START,
             true,
-        ))
+        );
+        {
+            let mut s = log.lock();
+            s.durable_slot = Some(s.header_slot);
+        }
+        Ok(log)
     }
 
     fn share(storage: S, header: &LogHeader) -> Arc<Shared<S>> {
@@ -476,6 +501,8 @@ impl<S: Storage> Log<S> {
                 appended: header.base_txn,
                 durable: header.base_txn,
                 allocated,
+                header_slot: slot_offset(header.generation),
+                durable_slot: None,
                 pristine,
                 pinned: 0,
                 syncing: false,
@@ -514,6 +541,10 @@ impl<S: Storage> Log<S> {
     /// `base_txn + 1`. The caller must have made every transaction up to
     /// `base_txn` durable elsewhere (a checkpoint). Returns `false`, doing
     /// nothing, while a blob is pinned: resetting would discard it.
+    ///
+    /// The reset is not synced (see "Resets" in the module documentation),
+    /// except the first one after opening, which first syncs the header it
+    /// found.
     pub fn reset(&self, base_txn: u64) -> Result<bool> {
         let mut s = self.lock();
         if s.poisoned {
@@ -536,18 +567,30 @@ impl<S: Storage> Log<S> {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         *generation = header.generation;
+        let storage = &self.shared.storage;
+        let durable_slot = match s.durable_slot {
+            Some(slot) => slot,
+            None => {
+                if let Err(e) = storage.sync() {
+                    s.poisoned = true;
+                    return Err(e);
+                }
+                s.header_slot
+            }
+        };
+        s.durable_slot = Some(durable_slot);
+        let slot = other_slot(durable_slot);
         // Header first: once it lands, old records fail the new salt, so
         // losing the truncation in a crash is harmless.
-        let storage = &self.shared.storage;
         let result = storage
-            .write_at(slot_offset(header.generation), &header.encode())
-            .and_then(|_| storage.set_size(RECORDS_START))
-            .and_then(|_| storage.sync());
+            .write_at(slot, &header.encode())
+            .and_then(|_| storage.set_size(RECORDS_START));
         if let Err(e) = result {
             s.poisoned = true;
             return Err(e);
         }
         s.header = header;
+        s.header_slot = slot;
         s.end = RECORDS_START;
         s.allocated = RECORDS_START;
         s.pristine = true;
@@ -666,15 +709,22 @@ impl<S: Storage> Log<S> {
                 s = self.synced.wait(s).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
-            // Lead a sync. It covers what was appended before it starts.
+            // Lead a sync. It covers what was appended before it starts,
+            // and the header, unless a reset writes a new one meanwhile.
             s.syncing = true;
             let target = s.appended;
+            let generation = s.header.generation;
             drop(s);
             let result = self.shared.storage.sync();
             s = self.lock();
             s.syncing = false;
             match result {
-                Ok(()) => s.durable = s.durable.max(target),
+                Ok(()) => {
+                    s.durable = s.durable.max(target);
+                    if s.header.generation == generation {
+                        s.durable_slot = Some(s.header_slot);
+                    }
+                }
                 Err(_) => s.poisoned = true,
             }
             self.synced.notify_all();
@@ -763,13 +813,14 @@ impl<S: Storage + 'static> Log<S> {
             }
             slots
                 .iter()
-                .filter_map(|s| match s {
-                    Slot::Valid(h) => Some(*h),
+                .enumerate()
+                .filter_map(|(i, s)| match s {
+                    Slot::Valid(h) => Some((*h, (i * SLOT_SIZE) as u64)),
                     _ => None,
                 })
-                .max_by_key(|h| h.generation)
+                .max_by_key(|(h, _)| h.generation)
         };
-        let Some(header) = header else {
+        let Some((header, header_slot)) = header else {
             if size == 0 || fresh_db {
                 return Ok((Log::create(storage, db_id, checkpoint_txn)?, Vec::new()));
             }
@@ -855,6 +906,7 @@ impl<S: Storage + 'static> Log<S> {
         let log = Log::with_state(shared, header, pos, size.max(pos), false);
         {
             let mut s = log.lock();
+            s.header_slot = header_slot;
             s.appended = expected - 1;
             s.durable = expected - 1;
         }
@@ -979,8 +1031,13 @@ fn blob_intact<S: Storage>(storage: &S, offset: u64, len: u32, crc: u32) -> Resu
     Ok(h.finalize() == crc)
 }
 
+/// Where a new log puts the header of `generation`.
 fn slot_offset(generation: u64) -> u64 {
     (generation % 2) * SLOT_SIZE as u64
+}
+
+fn other_slot(slot: u64) -> u64 {
+    SLOT_SIZE as u64 - slot
 }
 
 #[cfg(test)]
@@ -1357,7 +1414,7 @@ mod tests {
         let mut header = log.lock().header;
         header.version = 1;
         let mut image = log.storage().to_vec();
-        let at = slot_offset(header.generation) as usize;
+        let at = log.lock().header_slot as usize;
         image[at..at + SLOT_SIZE].copy_from_slice(&header.encode());
         let (log, replay) = Log::open(MemStorage::from_vec(image), 7, 0, false).unwrap();
         assert_eq!(replay.len(), 1);
@@ -1367,7 +1424,7 @@ mod tests {
         let mut header = log.lock().header;
         header.version = LOG_VERSION + 1;
         let mut image = log.storage().to_vec();
-        let at = slot_offset(header.generation) as usize;
+        let at = log.lock().header_slot as usize;
         image[at..at + SLOT_SIZE].copy_from_slice(&header.encode());
         assert!(matches!(
             Log::open(MemStorage::from_vec(image), 7, 0, false),
