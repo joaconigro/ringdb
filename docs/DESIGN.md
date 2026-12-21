@@ -504,11 +504,12 @@ one version bump.
   - Reads are one call into the caller's buffer, freeing needs no read, and
     values never move, so the internal `Stale` lookups go away. Tails under
     a page can stay in units.
-- **Commits copy each key about four times,** through three maps: the write
-  set, the overlay, and the fold. That is about 60% of the CPU of a large
-  insert and its checkpoint. The commit should take the write set instead of
-  cloning it, and a large transaction should fold by its size, not only
-  every 256 transactions.
+- **Commits copied each key about four times,** through three maps: the
+  write set, the overlay, and the fold. Now (done) the write set moves into
+  the overlay, sorted write sets build or merge it in one pass, folds walk
+  it in key order, and a fold also runs once the overlay holds
+  `FOLD_CHANGES` changes. The fold's copy into the tree remains, until the
+  immutable overlay lets it move them.
 - **Reads copy and lock too much.** Allocating and freeing the returned keys
   and values takes about half of a hot scan, a point read takes about seven
   lock operations, and scans copy recent keys out of the overlay under its

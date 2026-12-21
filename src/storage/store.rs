@@ -51,7 +51,9 @@
 //!   reader dropped the last reference, it would free every node the newer
 //!   tree no longer shares, tens of milliseconds after a large fold, with
 //!   its snapshot still holding the next fold back.
-//! - **Commits fold in batches** of [`FOLD_BATCH`] transactions. Copying a
+//! - **Commits fold in batches** of [`FOLD_BATCH`] transactions, or sooner
+//!   once the overlay holds [`FOLD_CHANGES`] changes, so a few large
+//!   transactions do not make it grow without bound. Copying a
 //!   path costs a node per level, so folding at every commit would copy the
 //!   same root on every commit. A fold also applies its changes in one
 //!   [`BeTree::write_batch`], so each node on the way is rebuilt once per
@@ -548,7 +550,8 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
                     return Err(e);
                 }
             };
-            write(&self.versions).insert(txn, &changes);
+            // The keys and values move into the overlay.
+            write(&self.versions).insert(txn, changes);
             self.inserted.store(txn, Ordering::Release);
             *last_txn = txn;
             txn
@@ -578,7 +581,11 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
                     self.visible.fetch_max(txn, Ordering::AcqRel);
                 }
             }
-            if read(&self.versions).txn_count() >= FOLD_BATCH {
+            let full = {
+                let versions = read(&self.versions);
+                versions.txn_count() >= FOLD_BATCH || versions.change_count() >= FOLD_CHANGES
+            };
+            if full {
                 self.fold()?;
             }
             if self.log.records_len() >= self.options.checkpoint_bytes {
@@ -877,6 +884,10 @@ impl Drop for SyncTimer {
 /// Transactions a commit leaves in the overlay before it folds them into
 /// the tree (see "Readers never wait").
 pub const FOLD_BATCH: usize = 256;
+
+/// Changes a commit leaves in the overlay, over all its transactions, before
+/// it folds them into the tree, however few transactions they came from.
+pub const FOLD_CHANGES: usize = 1 << 16;
 
 /// Changes recovery applies to the tree at once. Batches are much cheaper
 /// than single changes (see [`BeTree::write_batch`]).
@@ -1407,6 +1418,42 @@ mod tests {
             .collect();
         assert_eq!(all, model);
         assert_eq!(s.tree().pager().header().checkpoint_txn, 300);
+    }
+
+    #[test]
+    fn large_transactions_fold_by_size() {
+        let options = Options {
+            checkpoint_bytes: u64::MAX,
+            ..options()
+        };
+        let s = Store::open(MemStorage::new(), MemStorage::new(), options).unwrap();
+        let n = FOLD_CHANGES / 4;
+        let key = |i: usize| format!("k{i:06}").into_bytes();
+        let write = |round: u8| {
+            let mut tx = s.write().unwrap();
+            for i in 0..n {
+                tx.put(&key(i), &[round]).unwrap();
+            }
+            tx.commit().unwrap()
+        };
+        write(1);
+        let old = s.read().unwrap();
+        for round in 2..=4 {
+            write(round);
+        }
+        // Four transactions reach the size, far below `FOLD_BATCH`. The open
+        // snapshot holds the fold back to transaction 1.
+        assert_eq!(s.unfolded_txns(), 3);
+        assert_eq!(old.get(&key(7)).unwrap(), Some(vec![1]));
+        assert_eq!(s.get(&key(7)).unwrap(), Some(vec![4]));
+        drop(old);
+        write(5);
+        assert_eq!(s.unfolded_txns(), 0, "folded once the snapshot closed");
+        assert_eq!(s.get(&key(n - 1)).unwrap(), Some(vec![5]));
+        assert_eq!(
+            s.range(Bound::Unbounded, Bound::Unbounded).unwrap().len(),
+            n
+        );
     }
 
     #[test]

@@ -160,13 +160,21 @@ M2 builds on the read API, then the format changes, then the rest.
       Checkpoints: 2 syncs → 1, at about 0.07 ms more CPU for 10,000 pairs.
       Opening verifies only the newest commit, so it reads that commit's
       pages once (usually a small one, as `close` checkpoints last).
-- [ ] Fewer copies on commit. Each key passes through three `BTreeMap`s
-      (the write set, the overlay, then collect and drain at the fold) and
-      is copied about four times: about 60% of the CPU of inserting 10,000
-      pairs and checkpointing them, where building the pages is under 10%.
-      The commit should take the write set instead of cloning it, and a
-      large transaction should fold by its size, not only every 256
-      transactions.
+- [x] Fewer copies on commit. The overlay took about half the CPU of
+      inserting 10,000 pairs and checkpointing them: cloning keys and values
+      into it (and freeing the write set), then a lookup per key to collect
+      and drain them at the fold. Now the commit moves its write set into
+      the overlay, which keeps a key's single version inline and only a
+      count per transaction. A sorted write set builds the map in one pass,
+      or merges with it when large. Folds walk the map in key order and
+      apply each key's state once; a fold of everything swaps the map out
+      and frees it outside the lock. Folds also run once the overlay holds
+      `FOLD_CHANGES` (65,536) changes, so large transactions cannot make it
+      grow without bound. On Linux: 10,000 pairs in one transaction 3.47 →
+      2.11 ms, and with a checkpoint 7.32 → 4.44 ms; single-put commits,
+      point reads and recent scans unchanged. The fold still copies keys
+      and values into the tree: moving them waits for the immutable overlay
+      below, once readers capture overlay and tree together.
 - [ ] Background checkpoints on a second log segment, so commits never
       wait for one, with backpressure when checkpoints fall behind.
 

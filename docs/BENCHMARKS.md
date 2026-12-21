@@ -110,7 +110,7 @@ Times differ a little from the criterion medians above.
 
 | Workload | Time | Where it goes |
 | --- | --- | --- |
-| Insert 10,000 pairs, then checkpoint (no sync) | 5.0 ms commit, 16.7 ms checkpoint | Checkpoint: four syncs 11.8 ms (data file 6.7, log 5.1), 284 page writes 1.8 ms, about 2.6 ms of CPU. Of the CPU of commit and checkpoint together, about 60% moves keys through the write set, the overlay and the fold; building pages is under 10%. |
+| Insert 10,000 pairs, then checkpoint (no sync) | 5.0 ms commit, 16.7 ms checkpoint | Checkpoint: four syncs 11.8 ms (data file 6.7, log 5.1), 284 page writes 1.8 ms, about 2.6 ms of CPU. Of the CPU of commit and checkpoint together, about 60% moves keys through the write set, the overlay and the fold; building pages is under 10% (M1.5 cut that: 7.3 → 4.4 ms on Linux for the whole insert and checkpoint). |
 | Put a 1 MiB value, no sync | 4.6 ms | Syncs 70% (one checkpoint every 4 puts, four syncs each). 259 page writes per put, 0.66 ms. Reading the old value's 256 pages to free them, 0.19 ms. |
 | Get a 1 MiB value | 232 µs | 257 read calls, 160 µs. |
 | Scan 100 keys, cached | 9.4 µs | About half is allocating and freeing the returned keys and values; the rest finds leaves, merges and compares keys. |
