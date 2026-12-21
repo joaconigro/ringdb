@@ -180,7 +180,7 @@ M2 builds on the read API, then the format changes, then the rest.
 
 ### Reads
 
-- [ ] Borrowed reads: `get` returns a guard over the cached page (or takes
+- [x] Borrowed reads: `get` returns a guard over the cached page (or takes
       a closure), and iterators yield entries that borrow from the page
       instead of two new `Vec`s. Allocating and freeing those take about
       half of a hot scan. Settle this API before M2 builds on it; vector

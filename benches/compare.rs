@@ -88,7 +88,9 @@ trait Engine: Sized {
     }
     /// Writes all pairs in one transaction.
     fn put_all(&self, pairs: &[(Vec<u8>, Vec<u8>)]);
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
+    /// Passes the value of `key` to `f`, read in place where the engine
+    /// allows it (copied out otherwise).
+    fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R>;
     /// Reads `n` pairs from `start` on, and returns their total size.
     fn scan(&self, start: &[u8], n: usize) -> usize;
     /// Moves recent commits into the main structure: a checkpoint for the
@@ -142,8 +144,8 @@ impl Engine for Ring {
         tx.commit().unwrap();
     }
 
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.0.get(key).unwrap()
+    fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.0.get(key).unwrap().map(|v| f(&v))
     }
 
     fn settle(&self) {
@@ -155,8 +157,8 @@ impl Engine for Ring {
         r.iter(Bound::Included(start), Bound::Unbounded)
             .take(n)
             .map(|e| {
-                let (k, v) = e.unwrap();
-                k.len() + v.len()
+                let e = e.unwrap();
+                black_box(e.key()).len() + black_box(e.value()).len()
             })
             .sum()
     }
@@ -199,13 +201,15 @@ impl Engine for Sqlite {
         tx.commit().unwrap();
     }
 
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+    fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let mut stmt = self
             .0
             .prepare_cached("SELECT v FROM kv WHERE k = ?1")
             .unwrap();
         let mut rows = stmt.query([key]).unwrap();
-        rows.next().unwrap().map(|row| row.get(0).unwrap())
+        rows.next()
+            .unwrap()
+            .map(|row| f(row.get_ref(0).unwrap().as_blob().unwrap()))
     }
 
     fn settle(&self) {
@@ -222,9 +226,9 @@ impl Engine for Sqlite {
         let mut rows = stmt.query((start, n as i64)).unwrap();
         let mut total = 0;
         while let Some(row) = rows.next().unwrap() {
-            let k: Vec<u8> = row.get(0).unwrap();
-            let v: Vec<u8> = row.get(1).unwrap();
-            total += k.len() + v.len();
+            let k = row.get_ref(0).unwrap().as_blob().unwrap();
+            let v = row.get_ref(1).unwrap().as_blob().unwrap();
+            total += black_box(k).len() + black_box(v).len();
         }
         total
     }
@@ -264,10 +268,10 @@ impl Engine for Redb {
         tx.commit().unwrap();
     }
 
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+    fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let tx = self.db.begin_read().unwrap();
         let t = tx.open_table(TABLE).unwrap();
-        t.get(key).unwrap().map(|v| v.value().to_vec())
+        t.get(key).unwrap().map(|v| f(v.value()))
     }
 
     fn scan(&self, start: &[u8], n: usize) -> usize {
@@ -278,7 +282,7 @@ impl Engine for Redb {
             .take(n)
             .map(|e| {
                 let (k, v) = e.unwrap();
-                k.value().len() + v.value().len()
+                black_box(k.value()).len() + black_box(v.value()).len()
             })
             .sum()
     }
@@ -404,7 +408,7 @@ fn reads<E: Engine>(c: &mut Criterion, cold: bool) {
     g.bench_function(E::NAME, |b| {
         b.iter(|| {
             i += 1;
-            let v = db.get(&key(mix(i) % PRELOAD));
+            let v = db.get_with(&key(mix(i) % PRELOAD), |v| black_box(v).len());
             black_box(v.expect("present"))
         })
     });
@@ -462,7 +466,10 @@ fn large_values<E: Engine>(c: &mut Criterion) {
     g.bench_function(E::NAME, |b| {
         b.iter(|| {
             i += 1;
-            black_box(db.get(&key(i % 64)).expect("present"))
+            black_box(
+                db.get_with(&key(i % 64), |v| black_box(v).len())
+                    .expect("present"),
+            )
         })
     });
     g.finish();

@@ -239,7 +239,7 @@ fn check_recovery(disk: Disk, run: &Run, durability: Durability, syncs: CommitSy
     let store = disk.open(opts).unwrap();
     assert_eq!(store.last_txn(), k + 1, "{what}");
     assert_eq!(
-        store.get(b"after/recovery").unwrap(),
+        store.get(b"after/recovery").unwrap().map(Vec::from),
         Some(b"ok".to_vec()),
         "{what}"
     );

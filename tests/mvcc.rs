@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use proptest::prelude::*;
 use ringdb::Error;
 use ringdb::storage::format::MIN_PAGE_SIZE;
-use ringdb::storage::store::{Durability, Options, ReadTx, Store, WriteTx};
+use ringdb::storage::store::{Durability, Entry, Options, ReadTx, Store, WriteTx};
 use ringdb::storage::vfs::MemStorage;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -138,6 +138,7 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             prop_assert_eq!(&all, &history[*t], "reader of {} ranges", t);
                             let rev: Vec<_> = r
                                 .iter_rev(Bound::Unbounded, Bound::Unbounded)
+                                .map(|e| e.map(Entry::into_pair))
                                 .collect::<Result<_, _>>()
                                 .unwrap();
                             let want: Vec<_> = history[*t].clone().into_iter().rev().collect();
@@ -145,7 +146,7 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                             for k in 0..24 {
                                 let want = history[*t].get(&key(k)).cloned();
                                 prop_assert_eq!(
-                                    r.get(&key(k)).unwrap(),
+                                    r.get(&key(k)).unwrap().map(Vec::from),
                                     want.clone(),
                                     "reader of {} gets",
                                     t
@@ -203,6 +204,7 @@ fn run(ops: Vec<Op>, opts: Options) -> Result<(), TestCaseError> {
                                 .collect();
                         let rev: Vec<_> =
                             w.tx.iter_rev(Bound::Unbounded, Bound::Unbounded)
+                                .map(|e| e.map(Entry::into_pair))
                                 .collect::<Result<_, _>>()
                                 .unwrap();
                         let want: Vec<_> = expect.clone().into_iter().rev().collect();
@@ -424,7 +426,7 @@ fn bank(durability: Durability, checkpoint_bytes: u64) {
                         })
                         .collect();
                     assert_eq!(range.len(), ACCOUNTS as usize);
-                    let sum: u64 = range.iter().map(|(_, v)| balance(v)).sum();
+                    let sum: u64 = range.iter().map(|e| balance(e.value())).sum();
                     assert_eq!(sum, total, "snapshot {} is torn", r.snapshot());
                     let sum: u64 = (0..ACCOUNTS)
                         .map(|i| balance(&r.get(&account(i)).unwrap().unwrap()))

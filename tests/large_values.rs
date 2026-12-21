@@ -136,7 +136,10 @@ fn a_64_mib_value_is_never_held_in_memory_whole() {
         let reader = r.get_reader(b"big").unwrap().unwrap();
         assert_eq!(reader.len(), LEN);
         assert_eq!(check_streamed(reader), LEN);
-        assert_eq!(r.get(b"small").unwrap(), Some(b"value".to_vec()));
+        assert_eq!(
+            r.get(b"small").unwrap().map(Vec::from),
+            Some(b"value".to_vec())
+        );
     });
     eprintln!("streaming from pages: {:.2} MiB", used as f64 / MIB as f64);
     assert!(

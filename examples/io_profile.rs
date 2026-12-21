@@ -376,8 +376,8 @@ fn scan_100(db: &Db, i: u64) -> usize {
     )
     .take(100)
     .map(|e| {
-        let (k, v) = e.unwrap();
-        k.len() + v.len()
+        let e = e.unwrap();
+        e.key().len() + e.value().len()
     })
     .sum()
 }

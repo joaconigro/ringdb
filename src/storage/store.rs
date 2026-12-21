@@ -10,6 +10,11 @@
 //! while it is open. A read checks the version overlay first (see
 //! [`crate::storage::mvcc`]) and falls back to the tree.
 //!
+//! Reads copy nothing from the tree: `get` returns [`Bytes`] and iterators
+//! yield [`Entry`] pairs, which borrow from the tree's node and keep it in
+//! memory while they live. Bytes from the overlay are copies, made under
+//! its lock. `range` collects owned pairs.
+//!
 //! # Writes
 //!
 //! [`Store::write`](Core::write) opens a transaction on a snapshot. Its changes are
@@ -95,7 +100,7 @@
 //! it from there (see [`crate::storage::log`]). A checkpoint copies it to
 //! overflow pages a page at a time. [`WriteTx::put_from`] streams a value
 //! in from a reader, and [`ReadTx::get_reader`] streams one out, so a large
-//! value is never held in memory whole. `get` and range reads still return
+//! value is never held in memory whole. `get` and iterators still return
 //! whole values.
 //!
 //! A transaction that wrote a blob **pins** it until it commits or is
@@ -134,6 +139,7 @@ use crate::error::{Error, Result};
 use crate::storage::betree::{
     BeTree, Chunk, DEFAULT_CACHE_PAGES, TreeSnapshot, ValueCursor, as_slice,
 };
+pub use crate::storage::betree::{Bytes, Entry};
 use crate::storage::blob::{Data, READ_CHUNK};
 use crate::storage::format::{CommitSyncs, DEFAULT_PAGE_SIZE};
 use crate::storage::log::Change;
@@ -142,7 +148,6 @@ use crate::storage::segments::Segments;
 use crate::storage::vfs::{FileStorage, Storage};
 
 type Key = Vec<u8>;
-type Val = Vec<u8>;
 
 /// When a commit is made durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,16 +514,17 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
     }
 
     /// The latest visible value of `key`.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.read()?.get(key)
     }
 
-    /// The latest visible `(key, value)` pairs within the bounds, in order.
+    /// The latest visible `(key, value)` pairs within the bounds, in order,
+    /// copied out. [`ReadTx::iter`] copies nothing.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.read()?.range(start, end)
     }
 
-    fn get_at(&self, key: &[u8], snapshot: u64) -> Result<Option<Val>> {
+    fn get_at(&self, key: &[u8], snapshot: u64) -> Result<Option<Bytes>> {
         retry_stale(|| {
             self.check_poisoned()?;
             // Overlay first, then the tree, never both locks at once. A fold
@@ -527,9 +533,9 @@ impl<D: Storage + 'static, L: Storage + 'static> Core<D, L> {
             // other. A blob is read after the overlay's lock is released.
             let decided = read(&self.versions).read(key, snapshot);
             if let Some(decided) = decided {
-                return decided.map(Data::into_vec).transpose();
+                return decided.map(|v| v.into_vec().map(Bytes::from)).transpose();
             }
-            self.view().get(key)
+            self.view().get_bytes(key)
         })
     }
 
@@ -1224,13 +1230,13 @@ impl<D: Storage + 'static, L: Storage + 'static> Iter<'_, D, L> {
 
     /// The value of `key` at the snapshot, read again after a checkpoint
     /// moved the blob that held it.
-    fn reread(&self, key: &[u8]) -> Result<Vec<u8>> {
+    fn reread(&self, key: &[u8]) -> Result<Bytes> {
         self.store
             .get_at(key, self.snapshot)?
             .ok_or_else(|| Error::Corrupt("a value changed within its snapshot".into()))
     }
 
-    fn fail(&mut self, e: Error) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+    fn fail(&mut self, e: Error) -> Option<Result<Entry>> {
         self.tree = Chunk::empty();
         self.overlay = Vec::new().into_iter().peekable();
         self.next = None;
@@ -1240,7 +1246,7 @@ impl<D: Storage + 'static, L: Storage + 'static> Iter<'_, D, L> {
 }
 
 impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
+    type Item = Result<Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -1270,7 +1276,7 @@ impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
                     self.overlay.next();
                 }
                 if let Some((k, Some(v))) = self.own.next() {
-                    return Some(v.to_vec().map(|v| (k.clone(), v)));
+                    return Some(v.to_vec().map(|v| Entry::new(k.clone().into(), v.into())));
                 } // an own delete hides the key
             } else if in_overlay {
                 if in_tree {
@@ -1279,23 +1285,23 @@ impl<D: Storage + 'static, L: Storage + 'static> Iterator for Iter<'_, D, L> {
                 let Some((k, Some(v))) = self.overlay.next() else {
                     continue; // a delete hides the key
                 };
-                return match v.into_vec() {
-                    Ok(v) => Some(Ok((k, v))),
+                let v = match v.into_vec() {
+                    Ok(v) => v.into(),
                     Err(Error::Stale) => match self.reread(&k) {
-                        Ok(v) => Some(Ok((k, v))),
-                        Err(e) => self.fail(e),
+                        Ok(v) => v,
+                        Err(e) => return self.fail(e),
                     },
-                    Err(e) => self.fail(e),
+                    Err(e) => return self.fail(e),
                 };
+                return Some(Ok(Entry::new(k.into(), v)));
             } else {
-                let (k, v) = self.tree.next_entry().expect("peeked");
-                return match v {
-                    Ok(v) => Some(Ok((k, v))),
-                    Err(Error::Stale) => match self.reread(&k) {
-                        Ok(v) => Some(Ok((k, v))),
+                return match self.tree.next_entry().expect("peeked") {
+                    Ok(entry) => Some(Ok(entry)),
+                    Err((k, Error::Stale)) => match self.reread(&k) {
+                        Ok(v) => Some(Ok(Entry::new(k, v))),
                         Err(e) => self.fail(e),
                     },
-                    Err(e) => self.fail(e),
+                    Err((_, e)) => self.fail(e),
                 };
             }
         }
@@ -1315,7 +1321,8 @@ impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
         self.snapshot
     }
 
-    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// The value of `key` in this snapshot: see [`Bytes`].
+    pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.store.get_at(key, self.snapshot)
     }
 
@@ -1327,8 +1334,12 @@ impl<D: Storage + 'static, L: Storage + 'static> ReadTx<'_, D, L> {
         self.store.reader_at(key, self.snapshot)
     }
 
+    /// The `(key, value)` pairs within the bounds, in key order, copied
+    /// out. [`Self::iter`] copies nothing.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.iter(start, end).collect()
+        self.iter(start, end)
+            .map(|e| e.map(Entry::into_pair))
+            .collect()
     }
 
     /// Streams the `(key, value)` pairs within the bounds, in key order.
@@ -1426,9 +1437,13 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
     }
 
     /// The value of `key` as this transaction sees it.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// The value of `key` as this transaction sees it: see [`Bytes`].
+    pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         match self.writes.get(key) {
-            Some(change) => change.as_ref().map(Data::to_vec).transpose(),
+            Some(change) => change
+                .as_ref()
+                .map(|v| v.to_vec().map(Bytes::from))
+                .transpose(),
             None => self.store.get_at(key, self.snapshot()),
         }
     }
@@ -1446,8 +1461,12 @@ impl<D: Storage + 'static, L: Storage + 'static> WriteTx<'_, D, L> {
     }
 
     /// `(key, value)` pairs within the bounds as this transaction sees them.
+    /// The `(key, value)` pairs within the bounds, in key order, copied
+    /// out. [`Self::iter`] copies nothing.
     pub fn range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.iter(start, end).collect()
+        self.iter(start, end)
+            .map(|e| e.map(Entry::into_pair))
+            .collect()
     }
 
     /// Streams the `(key, value)` pairs within the bounds as this
@@ -1723,12 +1742,12 @@ mod tests {
         // Four transactions reach the size, far below `FOLD_BATCH`. The open
         // snapshot holds the fold back to transaction 1.
         assert_eq!(s.unfolded_txns(), 3);
-        assert_eq!(old.get(&key(7)).unwrap(), Some(vec![1]));
-        assert_eq!(s.get(&key(7)).unwrap(), Some(vec![4]));
+        assert_eq!(old.get(&key(7)).unwrap().map(Vec::from), Some(vec![1]));
+        assert_eq!(s.get(&key(7)).unwrap().map(Vec::from), Some(vec![4]));
         drop(old);
         write(5);
         assert_eq!(s.unfolded_txns(), 0, "folded once the snapshot closed");
-        assert_eq!(s.get(&key(n - 1)).unwrap(), Some(vec![5]));
+        assert_eq!(s.get(&key(n - 1)).unwrap().map(Vec::from), Some(vec![5]));
         assert_eq!(
             s.range(Bound::Unbounded, Bound::Unbounded).unwrap().len(),
             n
@@ -1742,7 +1761,7 @@ mod tests {
         tx.put(b"a", b"1").unwrap();
         tx.put(b"b", b"2").unwrap();
         assert_eq!(
-            tx.get(b"a").unwrap(),
+            tx.get(b"a").unwrap().map(Vec::from),
             Some(b"1".to_vec()),
             "reads its own writes"
         );
@@ -1758,8 +1777,8 @@ mod tests {
 
         let s = reopen(&s, options());
         assert_eq!(s.last_txn(), 2);
-        assert_eq!(s.get(b"a").unwrap(), None);
-        assert_eq!(s.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(s.get(b"a").unwrap().map(Vec::from), None);
+        assert_eq!(s.get(b"b").unwrap().map(Vec::from), Some(b"2".to_vec()));
         assert_eq!(
             s.tree().pager().header().checkpoint_txn,
             2,
@@ -1774,7 +1793,7 @@ mod tests {
         let mut tx = s.write().unwrap();
         tx.put(b"a", b"1").unwrap();
         drop(tx);
-        assert_eq!(s.get(b"a").unwrap(), None);
+        assert_eq!(s.get(b"a").unwrap().map(Vec::from), None);
         assert_eq!(s.write().unwrap().commit().unwrap(), 0, "empty commit");
         assert_eq!(s.log.records_len(), 0);
         assert_eq!(s.open_snapshots(), 0);
@@ -1789,8 +1808,11 @@ mod tests {
         put(&s, b"new", b"x");
         let after = s.read().unwrap();
 
-        assert_eq!(before.get(b"k").unwrap(), Some(b"v1".to_vec()));
-        assert_eq!(before.get(b"new").unwrap(), None);
+        assert_eq!(
+            before.get(b"k").unwrap().map(Vec::from),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(before.get(b"new").unwrap().map(Vec::from), None);
         assert_eq!(
             before
                 .range(Bound::Unbounded, Bound::Unbounded)
@@ -1798,7 +1820,10 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(after.get(b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(
+            after.get(b"k").unwrap().map(Vec::from),
+            Some(b"v2".to_vec())
+        );
         assert_eq!(
             after
                 .range(Bound::Unbounded, Bound::Unbounded)
@@ -1824,7 +1849,7 @@ mod tests {
             commits += 1;
         }
         assert_eq!(commits, FOLD_BATCH - 3, "folded before the batch was full");
-        assert_eq!(s.get(b"k").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(s.get(b"k").unwrap().map(Vec::from), Some(b"v2".to_vec()));
     }
 
     #[test]
@@ -1837,7 +1862,7 @@ mod tests {
         b.put(b"x", b"b").unwrap();
         a.commit().unwrap();
         assert!(matches!(b.commit(), Err(Error::Conflict)));
-        assert_eq!(s.get(b"x").unwrap(), Some(b"a".to_vec()));
+        assert_eq!(s.get(b"x").unwrap().map(Vec::from), Some(b"a".to_vec()));
 
         // Deletes count as writes too.
         let mut c = s.write().unwrap();
@@ -1862,7 +1887,7 @@ mod tests {
         b.put(b"users/2", b"b").unwrap();
         // Reading a key another transaction writes is not a conflict under
         // snapshot isolation; only writing the same key is.
-        assert_eq!(b.get(b"users/1").unwrap(), None);
+        assert_eq!(b.get(b"users/1").unwrap().map(Vec::from), None);
         a.commit().unwrap();
         b.commit().unwrap();
         assert_eq!(
@@ -1901,7 +1926,10 @@ mod tests {
         put(&s, b"k", b"2");
         assert!(!s.checkpoint().unwrap(), "the reader still needs version 1");
         assert!(s.log.total_len() > 0);
-        assert_eq!(reader.get(b"k").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(
+            reader.get(b"k").unwrap().map(Vec::from),
+            Some(b"1".to_vec())
+        );
         drop(reader);
         assert!(s.checkpoint().unwrap());
         assert_eq!(s.log.total_len(), 0);
@@ -1964,7 +1992,7 @@ mod tests {
         assert_eq!(records(), 0, "close leaves an empty log");
 
         let s = Store::open(db, logs.clone(), options()).unwrap();
-        assert_eq!(s.get(b"k").unwrap(), Some(b"w".to_vec()));
+        assert_eq!(s.get(b"k").unwrap().map(Vec::from), Some(b"w".to_vec()));
         assert_eq!(s.tree().pager().header().checkpoint_txn, 2);
     }
 
@@ -1975,7 +2003,7 @@ mod tests {
         assert!(tx.put(&vec![b'k'; 1000], b"").is_err());
         tx.put(b"ok", b"v").unwrap();
         tx.commit().unwrap();
-        assert_eq!(s.get(b"ok").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(s.get(b"ok").unwrap().map(Vec::from), Some(b"v".to_vec()));
     }
 
     #[test]
@@ -1986,11 +2014,11 @@ mod tests {
         put(&s, b"a", &big(1));
         put(&s, b"b", &big(2));
         put(&s, b"a", &big(3)); // supersedes the first
-        assert_eq!(s.get(b"a").unwrap(), Some(big(3)));
+        assert_eq!(s.get(b"a").unwrap().map(Vec::from), Some(big(3)));
 
         let s = reopen(&s, options()); // replays all three into the tree
-        assert_eq!(s.get(b"a").unwrap(), Some(big(3)));
-        assert_eq!(s.get(b"b").unwrap(), Some(big(2)));
+        assert_eq!(s.get(b"a").unwrap().map(Vec::from), Some(big(3)));
+        assert_eq!(s.get(b"b").unwrap().map(Vec::from), Some(big(2)));
         let mut tx = s.write().unwrap();
         tx.delete(b"b");
         tx.commit().unwrap();
@@ -2007,8 +2035,8 @@ mod tests {
             );
         }
         let s = reopen(&s, options());
-        assert_eq!(s.get(b"a").unwrap(), Some(big(3)));
-        assert_eq!(s.get(b"b").unwrap(), None);
+        assert_eq!(s.get(b"a").unwrap().map(Vec::from), Some(big(3)));
+        assert_eq!(s.get(b"b").unwrap().map(Vec::from), None);
     }
 
     fn k(i: u32) -> Vec<u8> {
@@ -2050,7 +2078,7 @@ mod tests {
             tx.put_from(b"c", 5000, &[0u8; 10][..]).is_err(),
             "reader ended early"
         );
-        assert_eq!(tx.get(b"a").unwrap(), Some(big.clone()));
+        assert_eq!(tx.get(b"a").unwrap().map(Vec::from), Some(big.clone()));
         assert_eq!(
             read_all(tx.get_reader(b"b").unwrap().unwrap()),
             pattern(5000, 2)
@@ -2066,13 +2094,16 @@ mod tests {
         let mut reader = r.get_reader(b"a").unwrap().unwrap();
         assert_eq!(reader.len(), big.len() as u64);
         assert_eq!(read_all(&mut reader), big);
-        assert_eq!(r.get(b"small").unwrap(), Some(b"abc".to_vec()));
+        assert_eq!(
+            r.get(b"small").unwrap().map(Vec::from),
+            Some(b"abc".to_vec())
+        );
         assert!(r.get_reader(b"missing").unwrap().is_none());
         drop(r);
 
         // Replayed from the log after a crash, then from pages.
         let s = reopen(&s, blob_options());
-        assert_eq!(s.get(b"a").unwrap(), Some(big.clone()));
+        assert_eq!(s.get(b"a").unwrap().map(Vec::from), Some(big.clone()));
         let r = s.read().unwrap();
         assert_eq!(read_all(r.get_reader(b"a").unwrap().unwrap()), big);
         assert_eq!(
@@ -2099,7 +2130,7 @@ mod tests {
         // The log's bytes are gone; the reader finds the value in the tree.
         head.extend(read_all(&mut reader));
         assert_eq!(head, big);
-        assert_eq!(r.get(b"k").unwrap(), Some(big.clone()));
+        assert_eq!(r.get(b"k").unwrap().map(Vec::from), Some(big.clone()));
         drop(r);
 
         // A tree published before the checkpoint still refers to the log:
@@ -2114,7 +2145,10 @@ mod tests {
         let held = s.view();
         assert!(s.checkpoint().unwrap());
         assert!(matches!(held.get(b"k"), Err(Error::Stale)));
-        assert_eq!(s.get(b"k").unwrap(), Some(pattern(150_000, 4)));
+        assert_eq!(
+            s.get(b"k").unwrap().map(Vec::from),
+            Some(pattern(150_000, 4))
+        );
         let all = s
             .range(Bound::Included(b"k"), Bound::Included(b"k"))
             .unwrap();
@@ -2145,13 +2179,13 @@ mod tests {
             } else {
                 r.iter(range.0, range.1)
             };
-            let mut got = vec![it.next().unwrap().unwrap()];
+            let mut got = vec![it.next().unwrap().unwrap().into_pair()];
             // The snapshot is of the last commit, so it does not hold back
             // the checkpoint, which copies the values to pages and resets
             // the log: the iterator's chunk still refers to the log.
             assert!(s.checkpoint().unwrap());
             assert_eq!(s.log.records_len(), 0);
-            got.extend(it.map(Result::unwrap));
+            got.extend(it.map(|e| e.unwrap().into_pair()));
             let mut want: Vec<_> = (0..16).map(|i| (k(i), value(i))).collect();
             if rev {
                 want.reverse();
@@ -2171,14 +2205,17 @@ mod tests {
         let r = s.read().unwrap();
         // The first chunk takes a few overlay keys, the next ones more.
         let mut it = r.iter(Bound::Unbounded, Bound::Unbounded);
-        assert_eq!(it.next().unwrap().unwrap().0, k(0));
+        assert_eq!(it.next().unwrap().unwrap().into_pair().0, k(0));
         assert_eq!(it.overlay.len(), FIRST_OVERLAY_CHUNK - 1);
         let mut it = it.skip(FIRST_OVERLAY_CHUNK - 1);
-        assert_eq!(it.next().unwrap().unwrap().0, k(FIRST_OVERLAY_CHUNK as u32));
+        assert_eq!(
+            it.next().unwrap().unwrap().into_pair().0,
+            k(FIRST_OVERLAY_CHUNK as u32)
+        );
         let got: Vec<_> = r
             .iter_rev(Bound::Unbounded, Bound::Excluded(&k(4000)))
             .take(1000)
-            .map(|e| e.unwrap().0)
+            .map(|e| e.unwrap().into_pair().0)
             .collect();
         assert_eq!(got, (3000..4000).rev().map(k).collect::<Vec<_>>());
     }
@@ -2199,9 +2236,15 @@ mod tests {
         tx.put(b"big", &pattern(1000, 6)).unwrap();
         tx.commit().unwrap();
         assert!(s.checkpoint().unwrap(), "committing unpins");
-        assert_eq!(s.get(b"big").unwrap(), Some(pattern(1000, 6)));
+        assert_eq!(
+            s.get(b"big").unwrap().map(Vec::from),
+            Some(pattern(1000, 6))
+        );
         let s = reopen(&s, blob_options());
-        assert_eq!(s.get(b"big").unwrap(), Some(pattern(1000, 6)));
+        assert_eq!(
+            s.get(b"big").unwrap().map(Vec::from),
+            Some(pattern(1000, 6))
+        );
     }
 
     #[test]
@@ -2225,10 +2268,14 @@ mod tests {
 
         let mut it = reader.iter(Bound::Unbounded, Bound::Unbounded);
         let mut rev = reader.iter_rev(Bound::Unbounded, Bound::Unbounded);
-        let mut seen_rev: Vec<_> = rev.by_ref().take(700).map(|e| e.unwrap().0).collect();
+        let mut seen_rev: Vec<_> = rev
+            .by_ref()
+            .take(700)
+            .map(|e| e.unwrap().into_pair().0)
+            .collect();
         let mut seen = Vec::new();
         for (n, item) in it.by_ref().enumerate() {
-            let (key, value) = item.unwrap();
+            let (key, value) = item.unwrap().into_pair();
             seen.push(key);
             assert_eq!(
                 value,
@@ -2260,13 +2307,13 @@ mod tests {
             "the reader still pins its versions"
         );
         for item in it {
-            let (key, value) = item.unwrap();
+            let (key, value) = item.unwrap().into_pair();
             assert_ne!(value, b"new".to_vec());
             seen.push(key);
         }
         assert_eq!(seen, expected);
         for item in rev {
-            let (key, value) = item.unwrap();
+            let (key, value) = item.unwrap().into_pair();
             assert_ne!(value, b"new".to_vec());
             seen_rev.push(key);
         }
@@ -2308,6 +2355,7 @@ mod tests {
 
         let got: Vec<_> = reader
             .iter(Bound::Unbounded, Bound::Unbounded)
+            .map(|e| e.map(Entry::into_pair))
             .collect::<Result<_>>()
             .unwrap();
         let want: Vec<_> = expected.clone().into_iter().collect();
@@ -2320,12 +2368,14 @@ mod tests {
         assert_eq!(got[0].0, k(301));
         let got: Vec<_> = reader
             .iter_rev(Bound::Unbounded, Bound::Unbounded)
+            .map(|e| e.map(Entry::into_pair))
             .collect::<Result<_>>()
             .unwrap();
         let want: Vec<_> = expected.clone().into_iter().rev().collect();
         assert_eq!(got, want);
         let got: Vec<_> = reader
             .iter_rev(Bound::Excluded(&k(300)), Bound::Included(&k(900)))
+            .map(|e| e.map(Entry::into_pair))
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(got.len(), 600);
@@ -2356,6 +2406,7 @@ mod tests {
         }
         let got: std::collections::BTreeMap<_, _> = tx
             .iter(Bound::Unbounded, Bound::Unbounded)
+            .map(|e| e.map(Entry::into_pair))
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(got, expected);
@@ -2375,13 +2426,14 @@ mod tests {
         assert_eq!(got, want);
         let got: Vec<_> = tx
             .iter_rev(Bound::Unbounded, Bound::Unbounded)
+            .map(|e| e.map(Entry::into_pair))
             .collect::<Result<_>>()
             .unwrap();
         let all: Vec<_> = expected.clone().into_iter().rev().collect();
         assert_eq!(got, all);
         let got: Vec<_> = tx
             .iter_rev(Bound::Excluded(&lo), Bound::Included(&hi))
-            .map(|e| e.unwrap().0)
+            .map(|e| e.unwrap().into_pair().0)
             .collect();
         assert_eq!(got, want.iter().rev().cloned().collect::<Vec<_>>());
         // Bounds that BTreeMap::range would panic on.
@@ -2412,7 +2464,7 @@ mod tests {
         let old = new_store();
         put(&old, b"old", b"x");
         let s = Store::open(MemStorage::new(), log_images(&old), options()).unwrap();
-        assert_eq!(s.get(b"old").unwrap(), None);
+        assert_eq!(s.get(b"old").unwrap().map(Vec::from), None);
         assert_eq!(s.last_txn(), 0);
     }
 
@@ -2444,7 +2496,7 @@ mod tests {
             ));
         } // dropped without close: recovery replays the log
         let s = Store::open_path(&path, Options::default()).unwrap();
-        assert_eq!(s.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(s.get(b"k").unwrap().map(Vec::from), Some(b"v".to_vec()));
         assert!(dir.join("app.pdb-log").exists());
         assert!(dir.join("app.pdb-log2").exists());
         drop(s);
@@ -2522,7 +2574,11 @@ mod tests {
                 std::thread::yield_now();
             }
             assert_eq!(s.read().unwrap().snapshot(), 0);
-            assert_eq!(s.get(b"k").unwrap(), None, "not durable, so not visible");
+            assert_eq!(
+                s.get(b"k").unwrap().map(Vec::from),
+                None,
+                "not durable, so not visible"
+            );
             // Another writer works on the durable state; it conflicts with
             // the pending commit, which will win.
             let mut tx = s.write().unwrap();
@@ -2533,7 +2589,7 @@ mod tests {
             assert_eq!(committer.join().unwrap(), 1);
         });
         assert_eq!(s.visible_txn(), 1);
-        assert_eq!(s.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(s.get(b"k").unwrap().map(Vec::from), Some(b"v".to_vec()));
     }
 
     type Disk = Arc<FaultyStorage>;
@@ -2557,7 +2613,11 @@ mod tests {
         let logs = logs
             .each_ref()
             .map(|log| db.on_same_disk_with(log.crash_image(CrashMode::LoseUnsynced)));
-        Store::open(db, logs, options()).unwrap().get(key).unwrap()
+        Store::open(db, logs, options())
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .map(Vec::from)
     }
 
     #[test]
@@ -2672,9 +2732,9 @@ mod tests {
             let s = &s;
             scope.spawn(move || {
                 let r = s.read().unwrap();
-                assert_eq!(r.get(&k(7)).unwrap(), Some(b"v".to_vec()));
+                assert_eq!(r.get(&k(7)).unwrap().map(Vec::from), Some(b"v".to_vec()));
                 assert_eq!(r.iter(Bound::Unbounded, Bound::Unbounded).count(), 500);
-                assert_eq!(s.get(&k(499)).unwrap(), Some(b"v".to_vec()));
+                assert_eq!(s.get(&k(499)).unwrap().map(Vec::from), Some(b"v".to_vec()));
                 done.send(()).unwrap();
             });
             let finished = wait.recv_timeout(std::time::Duration::from_secs(10));
@@ -2742,7 +2802,10 @@ mod tests {
         for i in 0..10 {
             assert_eq!(put(&s, &k(100_000 + i), b"v"), cut + 1 + i as u64);
         }
-        assert_eq!(s.get(&k(100_000)).unwrap(), Some(b"v".to_vec()));
+        assert_eq!(
+            s.get(&k(100_000)).unwrap().map(Vec::from),
+            Some(b"v".to_vec())
+        );
         assert!(lock(&s.ckpt).writing, "the checkpoint is still stuck");
         assert!(s.checkpointed.load(Ordering::Acquire) < cut);
 
@@ -2773,12 +2836,15 @@ mod tests {
             wait_until("filled", || s.log.records_len() >= limit);
             std::thread::sleep(Duration::from_millis(50));
             assert!(!writer.is_finished(), "a commit past the limit went on");
-            assert_eq!(s.get(b"held back").unwrap(), None);
+            assert_eq!(s.get(b"held back").unwrap().map(Vec::from), None);
             db.set_closed(false);
             writer.join().unwrap();
         });
         assert!(s.checkpointed.load(Ordering::Acquire) >= cut);
-        assert_eq!(s.get(b"held back").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(
+            s.get(b"held back").unwrap().map(Vec::from),
+            Some(b"v".to_vec())
+        );
     }
 
     #[test]
@@ -2798,13 +2864,86 @@ mod tests {
             0,
             "the reader needs txn 0"
         );
-        assert_eq!(reader.get(&k(0)).unwrap(), None);
+        assert_eq!(reader.get(&k(0)).unwrap().map(Vec::from), None);
         // No commit follows: closing the snapshot alone wakes the thread.
         drop(reader);
         wait_until("checkpointed", || {
             s.checkpointed.load(Ordering::Acquire) == cut
         });
         assert_eq!(s.log.retiring_cut(), None);
+    }
+
+    #[test]
+    fn reads_from_the_tree_borrow_from_its_nodes() {
+        let s = new_store();
+        for i in 0..300 {
+            put(&s, &k(i), format!("value {i}").as_bytes());
+        }
+        // Folded, before a checkpoint: nodes in memory. Then on pages.
+        for checkpoint in [false, true] {
+            if checkpoint {
+                assert!(s.checkpoint().unwrap());
+            }
+            assert!(s.unfolded_txns() < 300, "most commits are folded");
+            let v = s.get(&k(3)).unwrap().unwrap();
+            assert_eq!(v, b"value 3");
+            assert!(v.is_borrowed(), "checkpoint {checkpoint}: get copied");
+            let r = s.read().unwrap();
+            for e in r.iter(Bound::Unbounded, Bound::Included(&k(10))) {
+                let e = e.unwrap();
+                assert!(e.is_borrowed());
+            }
+        }
+        // A recent commit is in the overlay: its bytes are a copy.
+        put(&s, b"recent", b"r");
+        let v = s.get(b"recent").unwrap().unwrap();
+        assert_eq!(v, b"r");
+        assert!(!v.is_borrowed());
+    }
+
+    #[test]
+    fn bytes_outlive_the_nodes_and_pages_they_came_from() {
+        let s = new_store();
+        for i in 0..300 {
+            put(&s, &k(i), format!("old {i}").as_bytes());
+        }
+        let in_memory = s.get(&k(7)).unwrap().unwrap();
+        assert!(s.checkpoint().unwrap());
+        let on_page = s.get(&k(8)).unwrap().unwrap();
+        let entry = s
+            .read()
+            .unwrap()
+            .iter(Bound::Included(&k(9)), Bound::Unbounded)
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(in_memory.is_borrowed() && on_page.is_borrowed());
+        // Overwrite everything, twice, so the old nodes are dropped from
+        // the tree and their pages freed and written over.
+        for round in 0..2 {
+            for i in 0..300 {
+                put(&s, &k(i), format!("new {round} {i}").as_bytes());
+            }
+            assert!(s.checkpoint().unwrap());
+        }
+        assert_eq!(s.get(&k(7)).unwrap().unwrap(), b"new 1 7");
+        assert_eq!(in_memory, b"old 7");
+        assert_eq!(on_page, b"old 8");
+        assert_eq!((entry.key(), entry.value()), (&k(9)[..], &b"old 9"[..]));
+    }
+
+    #[test]
+    fn bytes_compare_and_convert_like_byte_slices() {
+        let owned = Bytes::from(b"abc".to_vec());
+        assert_eq!(owned, b"abc");
+        assert_eq!(owned, &b"abc"[..]);
+        assert_eq!(owned, b"abc".to_vec());
+        assert_eq!(b"abc".to_vec(), owned);
+        let later = Bytes::from(&b"abd"[..]);
+        assert!(owned < later);
+        assert_eq!(format!("{owned:?}"), format!("{:?}", b"abc".as_slice()));
+        assert_eq!(owned.clone().into_vec(), b"abc");
+        assert_eq!(Vec::from(owned), b"abc");
     }
 
     #[test]

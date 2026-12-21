@@ -514,6 +514,43 @@ impl PageNode {
         r.value(vl).expect("validated when the page was read")
     }
 
+    /// The value of leaf entry or put message `i`, as the page holds it, or
+    /// `None` for a delete message.
+    fn item_value_ref(&self, i: usize) -> Option<ValueRef<'_>> {
+        let at = self.items[i] as usize;
+        let mut r = if self.leaf {
+            let kl = self.u16_at(at);
+            Reader {
+                buf: &self.page,
+                pos: at + 4 + kl,
+            }
+        } else {
+            if self.page[at] == TAG_DELETE {
+                return None;
+            }
+            Reader {
+                buf: &self.page,
+                pos: at + 3 + self.u16_at(at + 1),
+            }
+        };
+        let vl = if self.leaf {
+            self.u16_at(at + 2) as u16
+        } else {
+            r.u16().expect("validated when the page was read")
+        };
+        Some(r.value_ref(vl).expect("validated when the page was read"))
+    }
+
+    /// Where `part`, a slice of this page, is in it.
+    fn slot(&self, part: &[u8]) -> Slot {
+        let start = part.as_ptr() as usize - self.page.as_ptr() as usize;
+        debug_assert!(start + part.len() <= self.page.len());
+        Slot::Range {
+            start: start as u32,
+            len: part.len() as u32,
+        }
+    }
+
     /// Buffered message `i`.
     fn msg(&self, i: usize) -> Msg {
         let at = self.items[i] as usize;
@@ -603,6 +640,53 @@ impl NodeRef {
                 Node::Internal { buffer, .. } => &buffer[i].0,
             },
             NodeRef::Page(p) => p.item_key(i),
+        }
+    }
+
+    /// The node, as the owner of bytes borrowed from it.
+    fn owner(&self) -> Owner {
+        match self {
+            NodeRef::Mem(n) => Owner::Mem(n.clone()),
+            NodeRef::Page(p) => Owner::Page(p.clone()),
+        }
+    }
+
+    /// Where the key of leaf entry or message `i` is in the node.
+    fn key_slot(&self, i: usize) -> Slot {
+        match self {
+            NodeRef::Mem(_) => Slot::Item {
+                item: i as u32,
+                part: Part::Key,
+            },
+            NodeRef::Page(p) => p.slot(p.item_key(i)),
+        }
+    }
+
+    /// Where the value of leaf entry or put message `i` is: in the node if
+    /// the node holds its bytes, or else as stored. `None` for a delete
+    /// message.
+    fn value_slot(&self, i: usize) -> Option<std::result::Result<Slot, Stored>> {
+        match self {
+            NodeRef::Mem(n) => {
+                let stored = match &**n {
+                    Node::Leaf { entries } => &entries[i].1,
+                    Node::Internal { buffer, .. } => match &buffer[i].1 {
+                        Msg::Put(v) => v,
+                        Msg::Delete => return None,
+                    },
+                };
+                Some(match stored {
+                    Stored::Inline(_) => Ok(Slot::Item {
+                        item: i as u32,
+                        part: Part::Value,
+                    }),
+                    other => Err(other.clone()),
+                })
+            }
+            NodeRef::Page(p) => Some(match p.item_value_ref(i)? {
+                ValueRef::Inline(v) => Ok(p.slot(v)),
+                ValueRef::Overflow(r) => Err(Stored::Overflow(r)),
+            }),
         }
     }
 
@@ -914,6 +998,306 @@ pub struct Chunk<S: Storage> {
     pub rest: Option<Vec<u8>>,
 }
 
+/// A key or value read from the store. It derefs to `&[u8]`.
+///
+/// Reads hand out bytes without copying them where they can: a key or a
+/// value held in a node of the tree (on a cached page, or in memory before
+/// a checkpoint) comes back as a reference to that node, and reading it
+/// costs a reference count instead of an allocation and a copy. Bytes from
+/// anywhere else (recent commits, large values) are bytes of their own.
+///
+/// A `Bytes` keeps its node in memory while it lives, so a handful kept
+/// for long can hold a few pages each: copy the bytes out
+/// ([`Bytes::into_vec`]) to keep them. Nodes never change once built, so
+/// the bytes stay the same whatever is committed meanwhile.
+#[derive(Clone)]
+pub struct Bytes {
+    owner: Owner,
+    slot: Slot,
+}
+
+/// What borrowed bytes are borrowed from.
+#[derive(Clone)]
+enum Owner {
+    None,
+    Page(Arc<PageNode>),
+    Mem(Arc<Node>),
+}
+
+/// Where bytes are: in their owner, or in a vector of their own.
+#[derive(Clone)]
+enum Slot {
+    Owned(Vec<u8>),
+    /// A range of the owner's page.
+    Range {
+        start: u32,
+        len: u32,
+    },
+    /// The key or inline value of an item of the owner's node.
+    Item {
+        item: u32,
+        part: Part,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    Key,
+    Value,
+}
+
+/// The bytes `slot` names in `owner`.
+fn slice<'a>(owner: &'a Owner, slot: &'a Slot) -> &'a [u8] {
+    match (slot, owner) {
+        (Slot::Owned(v), _) => v,
+        (Slot::Range { start, len }, Owner::Page(page)) => {
+            &page.page[*start as usize..*start as usize + *len as usize]
+        }
+        (Slot::Item { item, part }, Owner::Mem(node)) => {
+            let i = *item as usize;
+            let (key, value) = match &**node {
+                Node::Leaf { entries } => (&entries[i].0, &entries[i].1),
+                Node::Internal { buffer, .. } => match &buffer[i] {
+                    (k, Msg::Put(v)) => (k, v),
+                    (_, Msg::Delete) => unreachable!("deletes are never borrowed"),
+                },
+            };
+            match (part, value) {
+                (Part::Key, _) => key,
+                (Part::Value, Stored::Inline(v)) => v,
+                (Part::Value, _) => unreachable!("only inline values are borrowed"),
+            }
+        }
+        _ => unreachable!("bytes in a node come with their node"),
+    }
+}
+
+impl Bytes {
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        slice(&self.owner, &self.slot)
+    }
+
+    /// True if the bytes are a node's, not a copy.
+    #[cfg(test)]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        !matches!(self.slot, Slot::Owned(_))
+    }
+
+    /// The bytes, as a vector of their own. Moves them if they are owned
+    /// already, and copies them from their node otherwise.
+    pub fn into_vec(self) -> Vec<u8> {
+        match self.slot {
+            Slot::Owned(v) => v,
+            _ => self.as_slice().to_vec(),
+        }
+    }
+}
+
+/// A `(key, value)` pair from an iterator. Like [`Bytes`], it borrows from
+/// the tree's nodes where it can, so iterating copies nothing: the key and
+/// the value share one reference to their node.
+#[derive(Clone)]
+pub struct Entry {
+    owner: Owner,
+    key: Slot,
+    value: Slot,
+}
+
+impl Entry {
+    /// A pair from two handles. They share one owner where they can; a
+    /// value borrowed from another node than the key is copied.
+    pub(crate) fn new(key: Bytes, value: Bytes) -> Entry {
+        match (key.owner, value.owner) {
+            (owner, Owner::None) | (Owner::None, owner) => Entry {
+                owner,
+                key: key.slot,
+                value: value.slot,
+            },
+            (owner, value_owner) => {
+                let value = Slot::Owned(slice(&value_owner, &value.slot).to_vec());
+                Entry {
+                    owner,
+                    key: key.slot,
+                    value,
+                }
+            }
+        }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        slice(&self.owner, &self.key)
+    }
+
+    pub fn value(&self) -> &[u8] {
+        slice(&self.owner, &self.value)
+    }
+
+    /// The key and the value, as handles.
+    pub fn into_parts(self) -> (Bytes, Bytes) {
+        let key = Bytes {
+            owner: self.owner.clone(),
+            slot: self.key,
+        };
+        let value = Bytes {
+            owner: self.owner,
+            slot: self.value,
+        };
+        (key, value)
+    }
+
+    /// The key and the value, as vectors of their own: see
+    /// [`Bytes::into_vec`].
+    pub fn into_pair(self) -> (Vec<u8>, Vec<u8>) {
+        let (key, value) = self.into_parts();
+        (key.into_vec(), value.into_vec())
+    }
+
+    /// True if the key and value are a node's, not copies.
+    #[cfg(test)]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        !matches!(self.key, Slot::Owned(_)) && !matches!(self.value, Slot::Owned(_))
+    }
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Entry")
+            .field(&self.key())
+            .field(&self.value())
+            .finish()
+    }
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key() && self.value() == other.value()
+    }
+}
+
+impl Eq for Entry {}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(v: Vec<u8>) -> Self {
+        Bytes {
+            owner: Owner::None,
+            slot: Slot::Owned(v),
+        }
+    }
+}
+
+impl From<&[u8]> for Bytes {
+    fn from(v: &[u8]) -> Self {
+        Bytes::from(v.to_vec())
+    }
+}
+
+impl From<Bytes> for Vec<u8> {
+    fn from(b: Bytes) -> Self {
+        b.into_vec()
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for Bytes {
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Bytes {}
+
+impl PartialOrd for Bytes {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Bytes {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl std::hash::Hash for Bytes {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state)
+    }
+}
+
+impl PartialEq<[u8]> for Bytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for Bytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for Bytes {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for Bytes {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for Bytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Bytes> for Vec<u8> {
+    fn eq(&self, other: &Bytes) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Bytes> for [u8] {
+    fn eq(&self, other: &Bytes) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl PartialEq<Bytes> for &[u8] {
+    fn eq(&self, other: &Bytes) -> bool {
+        *self == other.as_slice()
+    }
+}
+
 /// A leaf entry or buffered message: `node` indexes the chunk's path.
 #[derive(Debug, Clone, Copy)]
 struct Pick {
@@ -953,23 +1337,25 @@ impl<S: Storage> Chunk<S> {
         self.pos = (self.pos + 1).min(self.picks.len());
     }
 
-    /// Takes the next entry. The key comes back even if reading the value
-    /// fails, so a caller can look the value up again.
-    pub fn next_entry(&mut self) -> Option<(Vec<u8>, Result<Vec<u8>>)> {
+    /// Takes the next entry, borrowed from its node: see [`Entry`]. If
+    /// reading the value fails, the key comes back with the error, so a
+    /// caller can look the value up again.
+    pub fn next_entry(&mut self) -> Option<std::result::Result<Entry, (Bytes, Error)>> {
         let p = *self.picks.get(self.pos)?;
         self.pos += 1;
         let (node, i) = (&self.nodes[p.node as usize], p.item as usize);
-        let key = node.item_key(i).to_vec();
-        let stored = if node.is_leaf() {
-            node.entry_value(i)
-        } else {
-            match node.msg(i) {
-                Msg::Put(v) => v,
-                Msg::Delete => unreachable!("deletes are never picked"),
+        let (owner, key) = (node.owner(), node.key_slot(i));
+        let value = match node.value_slot(i).expect("deletes are never picked") {
+            Ok(slot) => slot,
+            Err(stored) => {
+                let shared = self.shared.as_ref().expect("a chunk with picks has a tree");
+                match shared.resolve(stored) {
+                    Ok(v) => Slot::Owned(v),
+                    Err(e) => return Some(Err((Bytes { owner, slot: key }, e))),
+                }
             }
         };
-        let shared = self.shared.as_ref().expect("a chunk with picks has a tree");
-        Some((key, shared.resolve(stored)))
+        Some(Ok(Entry { owner, key, value }))
     }
 }
 
@@ -977,8 +1363,7 @@ impl<S: Storage> Iterator for Chunk<S> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, value) = self.next_entry()?;
-        Some(value.map(|v| (key, v)))
+        Some(self.next_entry()?.map(Entry::into_pair).map_err(|(_, e)| e))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1269,8 +1654,39 @@ impl<S: Storage> Shared<S> {
         self.locate(root, key)?.map(|v| self.resolve(v)).transpose()
     }
 
+    /// The value of `key`, borrowed from its node where the node holds it.
+    fn get_bytes(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<Bytes>> {
+        let Some((node, i)) = self.find(root, key)? else {
+            return Ok(None);
+        };
+        match node.value_slot(i) {
+            None => Ok(None),
+            Some(Ok(slot)) => Ok(Some(Bytes {
+                owner: node.owner(),
+                slot,
+            })),
+            Some(Err(stored)) => self.resolve(stored).map(|v| Some(Bytes::from(v))),
+        }
+    }
+
     /// The value stored under `key`, as its node holds it.
     fn locate(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<Stored>> {
+        let Some((node, i)) = self.find(root, key)? else {
+            return Ok(None);
+        };
+        Ok(if node.is_leaf() {
+            Some(node.entry_value(i))
+        } else {
+            match node.msg(i) {
+                Msg::Put(v) => Some(v),
+                Msg::Delete => None,
+            }
+        })
+    }
+
+    /// The node that decides `key`, and its item there: a leaf entry, or a
+    /// buffered message, which may be a delete.
+    fn find(&self, root: &Option<Child>, key: &[u8]) -> Result<Option<(NodeRef, usize)>> {
         let Some(root) = root else {
             return Ok(None);
         };
@@ -1279,13 +1695,10 @@ impl<S: Storage> Shared<S> {
         loop {
             let found = node.find_item(key);
             if node.is_leaf() {
-                return Ok(found.map(|i| node.entry_value(i)));
+                return Ok(found.map(|i| (node, i)));
             }
             if let Some(i) = found {
-                return Ok(match node.msg(i) {
-                    Msg::Put(v) => Some(v),
-                    Msg::Delete => None,
-                });
+                return Ok(Some((node, i)));
             }
             let i = node.pivot_partition(|p| p <= key);
             node = self.descend(&node.child(i), &mut depth)?;
@@ -1553,6 +1966,12 @@ impl<S: Storage> TreeSnapshot<S> {
     /// The value stored under `key`, if any.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.shared.get(&self.root, key)
+    }
+
+    /// Like [`TreeSnapshot::get`], borrowing the value from its node where
+    /// the node holds it: see [`Bytes`].
+    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.shared.get_bytes(&self.root, key)
     }
 
     /// A cursor that reads the value stored under `key` a piece at a time,

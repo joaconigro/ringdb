@@ -294,7 +294,7 @@ own has no snapshot to look its target up in.
   pages, and checks it against its CRC at the end. A 64 MiB value written,
   recovered, checkpointed and read back that way peaks at about 1 MiB of
   heap (`tests/large_values.rs`), where it used to be copied four times on
-  the way in. Range iterators and `get` still return whole values. M1.5
+  the way in. Iterators and `get` still return whole values. M1.5
   streams such values into contiguous runs of the database file instead,
   written once (see "Performance plan").
   - A blob record is reserved under the log's lock, and its bytes are
@@ -535,9 +535,15 @@ one version bump.
   and values takes about half of a hot scan, a point read takes about seven
   lock operations, and scans copy recent keys out of the overlay under its
   lock.
-  - **Borrowed reads.** Values and iterator entries borrow from the cached
-    page through a guard that holds the page's `Arc`, so nothing is copied
-    unless the caller copies it. M2's API builds on this, and vector search
+  - **Borrowed reads (done).** `get` returns `Bytes` and iterators yield
+    `Entry` pairs, which deref to `&[u8]` and hold the `Arc` of the node
+    they come from, a cached page or a node in memory: nothing is copied
+    unless the caller copies it. An entry's key and value share one
+    reference. Overlay reads and large values are still copies. On Linux
+    the reference count costs about what glibc takes to allocate and copy
+    a 16-byte key and a 100-byte value, so scans of such small pairs got
+    11% slower (6.2 → 7.0 µs per 100), while with 1,000-byte values a scan
+    is 37% faster than copying. M2's API builds on this, and vector search
     needs it.
   - **An immutable overlay.** The overlay becomes a structure readers walk
     without locks (for example a single-writer skiplist, as in LevelDB and

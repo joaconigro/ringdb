@@ -82,7 +82,14 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
   two. What remains is mostly the API: RingDB's iterator returns owned
   keys and values, two allocations per entry, while redb's returns
   entries straight from its pages, and this benchmark doesn't copy them.
-  Allocating and freeing those take about half of a hot scan.
+  Allocating and freeing those take about half of a hot scan. Since M1.5
+  entries borrow from the page instead, at the cost of a reference count
+  each; every engine's benchmark now reads values in place where it can
+  (`get_with`, and SQLite's borrowed columns). On Linux (i9-12900K, glibc,
+  2026-12-21), where small allocations are cheap, that made scans of
+  100-byte values 11% slower (6.2 → 7.0 µs) and 1 MiB gets 6% faster;
+  with 1,000-byte values a scan takes 16.5 µs borrowed against 26.2 µs
+  copied. Not yet measured on the macOS machine.
 - **Scans of recent commits cost about twice as much.** Before the
   checkpoint, the 100,000 keys of ten large transactions are all in the
   overlay (a fold needs 256 transactions). Overlay entries sit behind its
