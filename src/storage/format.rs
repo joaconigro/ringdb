@@ -17,10 +17,39 @@
 //! **Pages.** The checksum covers the page id as well as the payload, so a
 //! page written to the wrong offset is detected, not just bit rot.
 //!
-//! **Commit order.** Data pages are written and synced first, then the new
-//! header is written and synced. Pages are never overwritten in place by a
-//! commit (copy-on-write is the tree's job), so the previous header always
-//! points at intact data.
+//! **Pages are never overwritten in place** by a commit (copy-on-write is
+//! the tree's job): a commit writes only pages the previous commit does not
+//! use, so the previous header always points at intact data.
+//!
+//! # Commits
+//!
+//! A commit writes its pages and units, then a **manifest**, then the header,
+//! and syncs once ([`CommitSyncs::One`], the default). The manifest is a
+//! chain of pages, `[next: u64][count: u32][count × entry]`, each entry
+//! `[page id: u64][offset: u32][length: u32][hash: u128]`: every page and
+//! run of units the commit wrote and uses, with an XXH3-128 hash of the bytes
+//! written. The header points at the chain and holds a hash of its pages.
+//!
+//! A crash during the sync can leave the new header on disk without some of
+//! its pages. A page that missed its write still holds older contents with
+//! a valid checksum, which is why the manifest carries a hash of the new
+//! ones. Opening checks the newest commit against its manifest. If any of
+//! it is missing, it uses the other header slot instead: the commit before,
+//! which was durable before this one started, and whose pages this one left
+//! alone. The log still holds every transaction since then, since it is
+//! reset only after a checkpoint's commit returns. Opening then syncs, so
+//! that a commit found only in the OS cache is durable before the next one
+//! builds on it.
+//!
+//! The manifest lists only what the commit uses: a page or unit freed again
+//! before the commit may be overwritten by the next one, and must not make
+//! this one fail its check after a crash in that one. The manifest's pages
+//! are freed by the next commit, like the free list's.
+//!
+//! [`CommitSyncs::Two`] syncs the pages before writing the header, then
+//! syncs again, and writes no manifest: the header never lands before its
+//! pages, so opening checks nothing. It is for files whose crashes an
+//! attacker could shape, since XXH3 is not a cryptographic hash.
 //!
 //! # Free pages
 //!
@@ -67,8 +96,10 @@
 //! All integers are little-endian.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
 use crate::error::{Error, Result};
 use crate::storage::vfs::Storage;
@@ -77,7 +108,8 @@ use crate::storage::vfs::Storage;
 pub type PageId = u64;
 
 pub const MAGIC: [u8; 8] = *b"ringdb\0\x1a";
-pub const FORMAT_VERSION: u32 = 2;
+/// Version 3 added the commit manifest.
+pub const FORMAT_VERSION: u32 = 3;
 pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 pub const MIN_PAGE_SIZE: u32 = 1024;
 pub const MAX_PAGE_SIZE: u32 = 64 * 1024;
@@ -91,6 +123,23 @@ const FREELIST_PAGE_HEADER: usize = 12;
 pub const UNIT_SIZE: usize = 512;
 /// The most bytes [`Pager::write_pages`] writes in one call.
 const WRITE_RUN_BYTES: usize = 1 << 20;
+/// A manifest entry: page id, offset, length, 128-bit hash.
+const MANIFEST_ENTRY: usize = 32;
+
+/// How a commit makes itself durable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommitSyncs {
+    /// Write the pages, a manifest of their hashes and the header, then sync
+    /// once. Opening checks the newest commit against its manifest, and
+    /// falls back to the commit before it if anything is missing.
+    #[default]
+    One,
+    /// Write the pages, sync, then write the header and sync again: the
+    /// header never lands before its pages, so nothing needs checking. For
+    /// files whose crashes an attacker could shape, since the manifest's
+    /// hash is not cryptographic.
+    Two,
+}
 
 /// The committed database state recorded in a header slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +164,11 @@ pub struct Header {
     /// First page of the unit table's directory chain, or 0 if no page
     /// holds units.
     pub units: PageId,
+    /// First page of the commit's manifest chain, or 0 if the commit has
+    /// none (see "Commits").
+    pub manifest: PageId,
+    /// Hash of the manifest pages' payloads, in chain order.
+    pub manifest_hash: u128,
 }
 
 impl Header {
@@ -131,7 +185,9 @@ impl Header {
         b[56..64].copy_from_slice(&self.db_id.to_le_bytes());
         b[64..72].copy_from_slice(&self.checkpoint_txn.to_le_bytes());
         b[72..80].copy_from_slice(&self.units.to_le_bytes());
-        // 80..124 reserved, zero.
+        b[80..88].copy_from_slice(&self.manifest.to_le_bytes());
+        b[88..104].copy_from_slice(&self.manifest_hash.to_le_bytes());
+        // 104..124 reserved, zero.
         let crc = crc32fast::hash(&b[..HEADER_LEN - CHECKSUM_LEN]);
         b[HEADER_LEN - CHECKSUM_LEN..HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
         b
@@ -160,6 +216,8 @@ impl Header {
             db_id: u64_at(56),
             checkpoint_txn: u64_at(64),
             units: u64_at(72),
+            manifest: u64_at(80),
+            manifest_hash: u128::from_le_bytes(b[88..104].try_into().unwrap()),
         };
         let sane = valid_page_size(h.page_size)
             // The next commit adds one; a real database never gets here.
@@ -169,6 +227,7 @@ impl Header {
             && h.freelist < h.page_count
             && h.free_count < h.page_count
             && h.units < h.page_count
+            && h.manifest < h.page_count
             // A free-list chain may hold no entries: when the only free
             // page becomes the chain's own page, nothing is left to list.
             && (h.freelist != 0 || h.free_count == 0);
@@ -208,7 +267,7 @@ pub(crate) fn fuzz_fix_file(file: &mut Vec<u8>) {
         b[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         b[12..16].copy_from_slice(&MIN_PAGE_SIZE.to_le_bytes());
         b[24..32].copy_from_slice(&pages.to_le_bytes());
-        for at in [32, 40, 48, 72] {
+        for at in [32, 40, 48, 72, 80] {
             let v = u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) % pages;
             b[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
@@ -222,6 +281,70 @@ pub(crate) fn fuzz_fix_file(file: &mut Vec<u8>) {
             &PageIo::<crate::storage::vfs::MemStorage>::page_crc(id, body).to_le_bytes(),
         );
     }
+}
+
+/// Checks that the pages and units a commit wrote are on disk as written,
+/// against its manifest. Returns the manifest's pages. Fails with
+/// [`Error::Corrupt`] if anything is missing.
+fn verify_commit<S: Storage>(storage: &S, h: &Header) -> Result<Vec<PageId>> {
+    if h.manifest == 0 {
+        return Ok(Vec::new());
+    }
+    let page_size = h.page_size as usize;
+    if storage.size()? < h.page_count * page_size as u64 {
+        return Err(corrupt("file is shorter than the newest commit"));
+    }
+    let io = PageIo {
+        storage,
+        page_size,
+        poisoned: AtomicBool::new(false),
+    };
+    let capacity = (io.payload_size() - FREELIST_PAGE_HEADER) / MANIFEST_ENTRY;
+    let mut hash = Xxh3::new();
+    let mut pages = Vec::new();
+    let mut entries = Vec::new();
+    let mut next = h.manifest;
+    while next != 0 {
+        if next >= h.page_count || pages.len() as u64 >= h.page_count {
+            return Err(corrupt("manifest chain is out of range or cyclic"));
+        }
+        let page = io.read_page(next)?;
+        hash.update(&page);
+        pages.push(next);
+        let count = u32::from_le_bytes(page[8..12].try_into().unwrap()) as usize;
+        if count > capacity {
+            return Err(corrupt(format!("manifest page {next} is overfull")));
+        }
+        for e in page[FREELIST_PAGE_HEADER..]
+            .chunks_exact(MANIFEST_ENTRY)
+            .take(count)
+        {
+            let id = u64::from_le_bytes(e[0..8].try_into().unwrap());
+            let offset = u32::from_le_bytes(e[8..12].try_into().unwrap());
+            let len = u32::from_le_bytes(e[12..16].try_into().unwrap());
+            let want = u128::from_le_bytes(e[16..32].try_into().unwrap());
+            entries.push((id, offset, len, want));
+        }
+        next = u64::from_le_bytes(page[0..8].try_into().unwrap());
+    }
+    if hash.digest128() != h.manifest_hash {
+        return Err(corrupt("the manifest does not match its header"));
+    }
+    let mut buf = vec![0u8; page_size];
+    for (id, offset, len, want) in entries {
+        // In u64: a damaged entry must not wrap a 32-bit usize.
+        if id == 0 || id >= h.page_count || offset as u64 + len as u64 > page_size as u64 {
+            return Err(corrupt(format!(
+                "manifest entry for page {id} is out of range"
+            )));
+        }
+        let data = &mut buf[..len as usize];
+        storage.read_at(id * page_size as u64 + offset as u64, data)?;
+        if xxh3_128(data) != want {
+            return Err(corrupt(format!("page {id} of the last commit is missing")));
+        }
+    }
+    Ok(pages)
 }
 
 fn valid_page_size(size: u32) -> bool {
@@ -278,6 +401,12 @@ pub struct Pager<S: Storage> {
     unit_table: Vec<PageId>,
     /// The pages holding the committed unit directory, in chain order.
     unit_dir_pages: Vec<PageId>,
+    /// The pages holding the committed manifest, in chain order.
+    manifest_pages: Vec<PageId>,
+    /// What was written since the last commit, for the next manifest: by
+    /// page and offset, the length and hash.
+    written: Mutex<BTreeMap<(PageId, u32), (u32, u128)>>,
+    commit_syncs: CommitSyncs,
 }
 
 /// The units of one unit page, as bitmasks (bit `i` is unit `i`).
@@ -396,14 +525,14 @@ impl<S: Storage> PageIo<S> {
         Ok(())
     }
 
-    fn write_page(&self, id: PageId, payload: &[u8]) -> Result<()> {
-        self.write_pages([(id, payload)])
-    }
-
     /// Writes pages with one call per run of consecutive ids, of at most
     /// [`WRITE_RUN_BYTES`]. Pages in increasing id order form the longest
-    /// runs.
-    fn write_pages<'a>(&self, pages: impl IntoIterator<Item = (PageId, &'a [u8])>) -> Result<()> {
+    /// runs. `record` sees each page as written.
+    fn write_pages<'a>(
+        &self,
+        pages: impl IntoIterator<Item = (PageId, &'a [u8])>,
+        record: &mut dyn FnMut(PageId, &[u8]),
+    ) -> Result<()> {
         self.check_poisoned()?;
         let per_run = (WRITE_RUN_BYTES / self.page_size).max(1);
         let mut run: Vec<u8> = Vec::new();
@@ -420,6 +549,7 @@ impl<S: Storage> PageIo<S> {
             let at = run.len();
             run.resize(at + self.page_size, 0);
             self.encode_page(id, payload, &mut run[at..])?;
+            record(id, &run[at..]);
         }
         if !run.is_empty() {
             self.write_run(first, &run)?;
@@ -430,7 +560,12 @@ impl<S: Storage> PageIo<S> {
     /// Writes the pages laid out in `pages`, one page size each, to `ids`.
     /// Each page holds its payload, padded; the checksum is filled in here.
     /// One write call per run of consecutive ids.
-    fn write_laid_out(&self, ids: &[PageId], pages: &mut [u8]) -> Result<()> {
+    fn write_laid_out(
+        &self,
+        ids: &[PageId],
+        pages: &mut [u8],
+        record: &mut dyn FnMut(PageId, &[u8]),
+    ) -> Result<()> {
         self.check_poisoned()?;
         if pages.len() != ids.len() * self.page_size {
             return Err(Error::InvalidArgument("one page per id"));
@@ -439,6 +574,7 @@ impl<S: Storage> PageIo<S> {
         for (&id, page) in ids.iter().zip(pages.chunks_exact_mut(self.page_size)) {
             let (body, crc) = page.split_at_mut(payload);
             crc.copy_from_slice(&Self::page_crc(id, body).to_le_bytes());
+            record(id, page);
         }
         let mut start = 0;
         for end in 1..=ids.len() {
@@ -526,6 +662,9 @@ impl<S: Storage> Pager<S> {
             unit_undo: BTreeMap::new(),
             unit_table: Vec::new(),
             unit_dir_pages: Vec::new(),
+            manifest_pages: Vec::new(),
+            written: Mutex::default(),
+            commit_syncs: CommitSyncs::default(),
         }
     }
 
@@ -549,6 +688,8 @@ impl<S: Storage> Pager<S> {
             db_id: crate::storage::random_u64(),
             checkpoint_txn: 0,
             units: 0,
+            manifest: 0,
+            manifest_hash: 0,
         };
         storage.set_size(page_size as u64)?;
         // Both slots start valid, so a crash right after creation is harmless.
@@ -571,13 +712,15 @@ impl<S: Storage> Pager<S> {
             Header::decode(&buf[SLOT_SIZE..]),
         ];
 
-        let newest = slots
+        let mut valid: Vec<Header> = slots
             .iter()
             .filter_map(|s| match s {
                 SlotState::Valid(h) => Some(*h),
                 _ => None,
             })
-            .max_by_key(|h| h.sequence);
+            .collect();
+        valid.sort_by_key(|h| std::cmp::Reverse(h.sequence));
+        let newest = valid.first().copied();
         let insane = slots.iter().find_map(|s| match s {
             SlotState::Insane(seq) => Some(*seq),
             _ => None,
@@ -589,9 +732,8 @@ impl<S: Storage> Pager<S> {
                 "header {seq} has a valid checksum but impossible contents"
             )));
         }
-        let header = match newest {
-            Some(h) => h,
-            None => {
+        if newest.is_none() {
+            {
                 if let Some(v) = slots.iter().find_map(|s| match s {
                     SlotState::Unsupported(v) => Some(*v),
                     _ => None,
@@ -603,7 +745,22 @@ impl<S: Storage> Pager<S> {
                 }
                 return Err(corrupt("both header slots are damaged"));
             }
-        };
+        }
+        // A commit made with one sync may have lost pages its header points
+        // at. The other slot then holds the commit before it, which was
+        // durable before this one began, and whose pages it left alone.
+        let mut chosen = None;
+        for (i, header) in valid.iter().enumerate() {
+            match verify_commit(&storage, header) {
+                Ok(manifest_pages) => {
+                    chosen = Some((*header, manifest_pages));
+                    break;
+                }
+                Err(Error::Corrupt(_)) if i == 0 && valid.len() > 1 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let (header, manifest_pages) = chosen.expect("a header verifies, or open failed");
 
         let needed = header.page_count * header.page_size as u64;
         if storage.size()? < needed {
@@ -614,8 +771,15 @@ impl<S: Storage> Pager<S> {
         // Pages past page_count belong to a commit that never finished; they
         // are simply overwritten by later allocations.
         let mut pager = Pager::new(storage, header);
+        pager.manifest_pages = manifest_pages;
         pager.load_freelist()?;
         pager.load_units()?;
+        if header.manifest != 0 {
+            // The commit may sit in the OS cache only. Make it durable before
+            // the next commit builds on it, or a crash in that one could
+            // leave neither to fall back to.
+            pager.mutate(|s| s.sync())?;
+        }
         Ok(pager)
     }
 
@@ -772,12 +936,18 @@ impl<S: Storage> Pager<S> {
         self.units.iter().map(|(&id, p)| (id, p.live))
     }
 
-    /// Pages holding allocation metadata: the free list, the unit table and
-    /// its directory.
+    /// Pages holding the committed manifest.
+    pub fn manifest_page_count(&self) -> usize {
+        self.manifest_pages.len()
+    }
+
+    /// Pages holding metadata: the free list, the unit table and its
+    /// directory, and the manifest.
     pub fn meta_page_count(&self) -> usize {
         self.freelist_pages.len()
             + self.unit_table.iter().filter(|&&id| id != 0).count()
             + self.unit_dir_pages.len()
+            + self.manifest_pages.len()
     }
 
     /// Records a unit page's new state, saving its state from before this
@@ -872,7 +1042,9 @@ impl<S: Storage> Pager<S> {
                 "units were not allocated in this transaction",
             ));
         }
-        self.io.write_units(run.page, run.unit, data)
+        self.io.write_units(run.page, run.unit, data)?;
+        self.record(run.page, run.unit * UNIT_SIZE as u32, data);
+        Ok(())
     }
 
     /// Releases a run of units that readers may still be using: like
@@ -1059,6 +1231,7 @@ impl<S: Storage> Pager<S> {
         self.free = &self.committed_free - &self.limbo.keys().copied().collect();
         self.pending.clear();
         self.allocated.clear();
+        self.written().clear();
         for (id, before) in std::mem::take(&mut self.unit_undo) {
             self.put_unit_page(id, before);
         }
@@ -1081,8 +1254,27 @@ impl<S: Storage> Pager<S> {
 
     /// Writes `payload` to page `id`. Shorter payloads are zero-padded.
     pub fn write_page(&self, id: PageId, payload: &[u8]) -> Result<()> {
-        self.check_id(id)?;
-        self.io.write_page(id, payload)
+        self.write_pages([(id, payload)])
+    }
+
+    fn written(&self) -> MutexGuard<'_, BTreeMap<(PageId, u32), (u32, u128)>> {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that `data` was written at `offset` in page `id`, for the
+    /// manifest. Earlier writes it overlaps are gone.
+    fn record(&self, id: PageId, offset: u32, data: &[u8]) {
+        let end = offset + data.len() as u32;
+        let mut written = self.written();
+        let stale: Vec<(PageId, u32)> = written
+            .range((id, 0)..=(id, u32::MAX))
+            .filter(|&(&(_, at), &(len, _))| at < end && offset < at + len)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in stale {
+            written.remove(&key);
+        }
+        written.insert((id, offset), (data.len() as u32, xxh3_128(data)));
     }
 
     /// Writes several pages, like [`Pager::write_page`], with one write call
@@ -1097,7 +1289,8 @@ impl<S: Storage> Pager<S> {
             bad_id = self.check_id(id);
             bad_id.is_ok().then_some((id, payload))
         });
-        self.io.write_pages(checked)?;
+        self.io
+            .write_pages(checked, &mut |id, page| self.record(id, 0, page))?;
         bad_id
     }
 
@@ -1108,7 +1301,8 @@ impl<S: Storage> Pager<S> {
         for &id in ids {
             self.check_id(id)?;
         }
-        self.io.write_laid_out(ids, pages)
+        self.io
+            .write_laid_out(ids, pages, &mut |id, page| self.record(id, 0, page))
     }
 
     /// Reads page `id` and verifies its checksum. Returns the payload.
@@ -1119,9 +1313,9 @@ impl<S: Storage> Pager<S> {
     }
 
     /// Durably commits every page written so far, with `root` as the new tree
-    /// root, and writes the new free list. Syncs the data before the header,
-    /// so a crash at any point leaves either the old or the new state, never
-    /// a mix. Keeps the header's `checkpoint_txn`.
+    /// root, and writes the new free list. A crash at any point leaves either
+    /// the old or the new state, never a mix (see "Commits"). Keeps the
+    /// header's `checkpoint_txn`.
     pub fn commit(&mut self, root: PageId) -> Result<()> {
         self.commit_checkpoint(root, self.header.checkpoint_txn)
     }
@@ -1149,15 +1343,35 @@ impl<S: Storage> Pager<S> {
         let mut reusable = self.free.clone();
         let mut entries: Vec<PageId> = self.pending.iter().copied().collect();
         entries.extend(&self.freelist_pages);
+        entries.extend(&self.manifest_pages);
         // Limbo pages are free on disk: no reader survives a reopen.
         entries.extend(self.limbo.keys());
+        let one_sync = self.commit_syncs == CommitSyncs::One;
+        let mut manifest = if one_sync {
+            self.manifest_entries()
+        } else {
+            Vec::new()
+        };
 
-        // Choose pages for the new chain. Taking a free page also removes it
-        // from the list, so recompute how many are needed after each one.
+        // Choose pages for the new free-list chain and the manifest. Taking
+        // a free page also removes it from the list, so recompute how many
+        // are needed after each one. The manifest lists the chain's pages
+        // too, but not its own: the header holds their hash.
         let capacity = self.freelist_capacity();
+        let per_manifest_page = self.manifest_capacity();
         let mut chain = Vec::new();
-        while chain.len() < (reusable.len() + entries.len()).div_ceil(capacity) {
-            chain.push(reusable.pop_first().unwrap_or_else(|| {
+        let mut manifest_chain = Vec::new();
+        loop {
+            let page = if chain.len() < (reusable.len() + entries.len()).div_ceil(capacity) {
+                &mut chain
+            } else if one_sync
+                && manifest_chain.len() < (manifest.len() + chain.len()).div_ceil(per_manifest_page)
+            {
+                &mut manifest_chain
+            } else {
+                break;
+            };
+            page.push(reusable.pop_first().unwrap_or_else(|| {
                 self.page_count += 1;
                 self.page_count - 1
             }));
@@ -1184,6 +1398,40 @@ impl<S: Storage> Pager<S> {
             .collect();
         self.write_pages(chain.iter().copied().zip(pages.iter().map(Vec::as_slice)))?;
 
+        // The manifest: every page and unit run this commit wrote and uses.
+        let mut manifest_hash = Xxh3::new();
+        if one_sync {
+            let written = self.written();
+            for &id in &chain {
+                let (len, hash) = written[&(id, 0)];
+                manifest.push((id, 0, len, hash));
+            }
+            drop(written);
+            let mut pages = Vec::with_capacity(manifest_chain.len());
+            for (i, part) in manifest.chunks(per_manifest_page).enumerate() {
+                let mut page = vec![0u8; self.payload_size()];
+                let next = manifest_chain.get(i + 1).copied().unwrap_or(0);
+                page[0..8].copy_from_slice(&next.to_le_bytes());
+                page[8..12].copy_from_slice(&(part.len() as u32).to_le_bytes());
+                let slots = page[FREELIST_PAGE_HEADER..].chunks_exact_mut(MANIFEST_ENTRY);
+                for (slot, &(id, offset, len, hash)) in slots.zip(part) {
+                    slot[0..8].copy_from_slice(&id.to_le_bytes());
+                    slot[8..12].copy_from_slice(&offset.to_le_bytes());
+                    slot[12..16].copy_from_slice(&len.to_le_bytes());
+                    slot[16..32].copy_from_slice(&hash.to_le_bytes());
+                }
+                manifest_hash.update(&page);
+                pages.push(page);
+            }
+            debug_assert_eq!(pages.len(), manifest_chain.len());
+            self.write_pages(
+                manifest_chain
+                    .iter()
+                    .copied()
+                    .zip(pages.iter().map(Vec::as_slice)),
+            )?;
+        }
+
         // A page at the end can be allocated and freed in one transaction
         // without ever being written. The file must still cover every page
         // the header counts, or the next open refuses it.
@@ -1191,7 +1439,9 @@ impl<S: Storage> Pager<S> {
         if self.storage().size()? < needed {
             self.mutate(|s| s.set_size(needed))?;
         }
-        self.mutate(|s| s.sync())?;
+        if !one_sync {
+            self.mutate(|s| s.sync())?;
+        }
         let next = Header {
             page_size: self.header.page_size,
             sequence: self.header.sequence + 1, // checked above
@@ -1202,6 +1452,12 @@ impl<S: Storage> Pager<S> {
             db_id: self.header.db_id,
             checkpoint_txn,
             units: self.unit_dir_pages.first().copied().unwrap_or(0),
+            manifest: manifest_chain.first().copied().unwrap_or(0),
+            manifest_hash: if manifest_chain.is_empty() {
+                0
+            } else {
+                manifest_hash.digest128()
+            },
         };
         let slot = (next.sequence % 2) as usize;
         // If either step fails, the new header may or may not be on disk, so
@@ -1220,6 +1476,8 @@ impl<S: Storage> Pager<S> {
         self.pending.clear();
         self.allocated.clear();
         self.freelist_pages = chain;
+        self.manifest_pages = manifest_chain;
+        self.written().clear();
         // Units pending or allocated in this transaction are ordinary free
         // or live units now.
         for id in std::mem::take(&mut self.unit_undo).into_keys() {
@@ -1233,6 +1491,41 @@ impl<S: Storage> Pager<S> {
             }
         }
         Ok(())
+    }
+
+    /// Entries a manifest holds.
+    fn manifest_capacity(&self) -> usize {
+        (self.payload_size() - FREELIST_PAGE_HEADER) / MANIFEST_ENTRY
+    }
+
+    /// The writes since the last commit that the commit uses: whole pages
+    /// allocated since then and not freed again, and units it holds. A
+    /// page or unit freed again may be overwritten after the commit, so it
+    /// must not be checked.
+    fn manifest_entries(&self) -> Vec<(PageId, u32, u32, u128)> {
+        let units_per_page = self.units_per_page();
+        self.written()
+            .iter()
+            .filter(|&(&(id, offset), &(len, _))| match self.units.get(&id) {
+                Some(page) => {
+                    let first = offset / UNIT_SIZE as u32;
+                    let end = (offset + len)
+                        .div_ceil(UNIT_SIZE as u32)
+                        .min(units_per_page);
+                    let mask = unit_mask(first, end - first);
+                    page.live & page.allocated & mask == mask
+                }
+                None => {
+                    offset == 0 && self.allocated.contains(&id) && !self.limbo.contains_key(&id)
+                }
+            })
+            .map(|(&(id, offset), &(len, hash))| (id, offset, len, hash))
+            .collect()
+    }
+
+    /// Sets how commits make themselves durable (one sync by default).
+    pub fn set_commit_syncs(&mut self, syncs: CommitSyncs) {
+        self.commit_syncs = syncs;
     }
 
     /// Rewrites the unit table pages whose masks changed in this transaction,
@@ -1426,10 +1719,10 @@ mod tests {
         p.commit(c).unwrap();
         let p = reopen(p).unwrap();
         assert_eq!(p.header().root, c);
-        // Nothing leaked: the header, `a` and `c`, and free-list pages.
+        // Nothing leaked: the header, `a` and `c`, and metadata pages.
         assert_eq!(
             p.page_count() as usize,
-            1 + 2 + p.free_page_count() + p.freelist_page_count()
+            1 + 2 + p.free_page_count() + p.meta_page_count()
         );
     }
 
@@ -1450,7 +1743,8 @@ mod tests {
 
     #[test]
     fn a_never_written_page_at_the_end_still_counts() {
-        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        // With one sync, the manifest would take `c`.
+        let mut p = create_two_syncs(MIN_PAGE_SIZE);
         let a = p.allocate();
         let b = p.allocate();
         let c = p.allocate();
@@ -1465,6 +1759,15 @@ mod tests {
         assert_eq!(&p.read_page(a).unwrap()[..4], b"root");
     }
 
+    /// A pager whose commits sync twice, so they have no manifest: for
+    /// tests of exact layouts, and of metadata damaged with valid checksums
+    /// (which a manifest would catch first, falling back a commit).
+    fn create_two_syncs(page_size: u32) -> Pager<MemStorage> {
+        let mut p = Pager::create(MemStorage::new(), page_size).unwrap();
+        p.set_commit_syncs(CommitSyncs::Two);
+        p
+    }
+
     fn empty_header() -> Header {
         Header {
             page_size: MIN_PAGE_SIZE,
@@ -1476,6 +1779,8 @@ mod tests {
             db_id: 7,
             checkpoint_txn: 0,
             units: 0,
+            manifest: 0,
+            manifest_hash: 0,
         }
     }
 
@@ -1592,7 +1897,7 @@ mod tests {
         assert_eq!(p.unit_pages().count(), 0);
         assert_eq!(
             p.meta_page_count(),
-            p.freelist_page_count(),
+            p.freelist_page_count() + p.manifest_page_count(),
             "no unit table left"
         );
         assert!(p.is_free(a.page));
@@ -1613,7 +1918,7 @@ mod tests {
 
     #[test]
     fn a_damaged_unit_table_is_rejected() {
-        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let mut p = create_two_syncs(MIN_PAGE_SIZE);
         let a = take(&mut p, 1).page;
         let keep = p.allocate();
         p.write_page(keep, b"root").unwrap();
@@ -1695,6 +2000,95 @@ mod tests {
         assert!(p.write_laid_out(&laid, &mut pages[size..]).is_err());
     }
 
+    /// Damages the header slot of the newest commit, as a torn write would.
+    fn tear_newest_header(image: &mut [u8], sequence: u64) {
+        let slot = (sequence % 2) as usize * SLOT_SIZE;
+        image[slot + 20] ^= 1;
+    }
+
+    #[test]
+    fn a_one_sync_commit_with_a_missing_page_falls_back() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let a = p.allocate();
+        let b = p.allocate();
+        p.write_page(a, b"a1").unwrap();
+        p.write_page(b, b"b1").unwrap();
+        p.commit(a).unwrap();
+        p.free(b).unwrap();
+        p.commit(a).unwrap(); // `b` is free from here on
+        let before = p.storage().to_vec();
+        let c = p.allocate();
+        assert_eq!(c, b, "reuses the freed page");
+        p.write_page(c, b"c3").unwrap();
+        p.commit(c).unwrap();
+        assert_ne!(p.header().manifest, 0);
+
+        // The newest commit, whole.
+        let after = p.storage().to_vec();
+        let q = Pager::open(MemStorage::from_vec(after.clone())).unwrap();
+        assert_eq!((q.header().sequence, q.header().root), (3, c));
+
+        // Its write of `c` lost: the page holds `b1`, with a valid checksum.
+        let mut image = after;
+        let at = c as usize * MIN_PAGE_SIZE as usize;
+        let page = at..at + MIN_PAGE_SIZE as usize;
+        image[page.clone()].copy_from_slice(&before[page]);
+        let q = Pager::open(MemStorage::from_vec(image)).unwrap();
+        assert_eq!((q.header().sequence, q.header().root), (2, a));
+        assert_eq!(&q.read_page(a).unwrap()[..2], b"a1");
+        assert!(q.is_free(b));
+    }
+
+    #[test]
+    fn the_manifest_skips_pages_freed_in_the_same_transaction() {
+        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let root = p.allocate();
+        p.write_page(root, b"root").unwrap();
+        let scratch: Vec<PageId> = (0..5).map(|_| p.allocate()).collect();
+        for &id in &scratch {
+            p.write_page(id, b"scratch").unwrap();
+        }
+        for &id in &scratch {
+            p.free(id).unwrap(); // free again before the commit
+        }
+        p.commit(root).unwrap();
+        // The next commit may overwrite every free page at once...
+        let free: Vec<PageId> = (1..p.page_count()).filter(|&id| p.is_free(id)).collect();
+        assert!(free.iter().any(|id| scratch.contains(id)));
+        for _ in &free {
+            let id = p.allocate();
+            p.write_page(id, b"reused").unwrap();
+        }
+        p.commit(root).unwrap();
+        // ...so when it is torn, the commit before it must still verify.
+        let mut image = p.storage().to_vec();
+        tear_newest_header(&mut image, 2);
+        let q = Pager::open(MemStorage::from_vec(image)).unwrap();
+        assert_eq!((q.header().sequence, q.header().root), (1, root));
+    }
+
+    #[test]
+    fn two_sync_commits_have_no_manifest() {
+        let mut p = create_two_syncs(MIN_PAGE_SIZE);
+        let a = p.allocate();
+        p.write_page(a, b"a").unwrap();
+        p.commit(a).unwrap();
+        assert_eq!((p.header().manifest, p.manifest_page_count()), (0, 0));
+        // Switching to one sync later works, and the next commit retires
+        // nothing it should not.
+        let mut p = reopen(p).unwrap();
+        let b = p.allocate();
+        p.write_page(b, b"b").unwrap();
+        p.commit(b).unwrap();
+        assert_ne!(p.header().manifest, 0);
+        let p = reopen(p).unwrap();
+        assert_eq!(&p.read_page(b).unwrap()[..1], b"b");
+        assert_eq!(
+            p.page_count() as usize,
+            1 + 2 + p.free_page_count() + p.meta_page_count()
+        );
+    }
+
     #[test]
     fn create_open_round_trip() {
         let mut p = Pager::create(MemStorage::new(), DEFAULT_PAGE_SIZE).unwrap();
@@ -1706,7 +2100,7 @@ mod tests {
 
         let p = reopen(p).unwrap();
         assert_eq!(p.header().root, a);
-        assert_eq!(p.page_count(), 3);
+        assert_eq!(p.page_count(), 4, "`a`, `b` and a manifest page");
         assert_eq!(&p.read_page(a).unwrap()[..5], b"hello");
         assert_eq!(p.read_page(b).unwrap(), vec![7; p.payload_size()]);
     }
@@ -1721,7 +2115,7 @@ mod tests {
         p.write_page(b, b"y").unwrap(); // no commit
 
         let p = reopen(p).unwrap();
-        assert_eq!(p.page_count(), 2);
+        assert_eq!(p.page_count(), 3, "`a` and a manifest page");
         assert!(p.read_page(b).is_err());
     }
 
@@ -1889,7 +2283,12 @@ mod tests {
         p.commit(ids[0]).unwrap();
         let (pages, free, chain) = (p.page_count(), p.free_page_count(), p.freelist_page_count());
         assert!(chain >= 3);
-        assert_eq!(pages as usize, 1 + 1 + free + chain, "no page is leaked");
+        let manifest = p.manifest_page_count();
+        assert_eq!(
+            pages as usize,
+            1 + 1 + free + chain + manifest,
+            "no page is leaked"
+        );
 
         let mut p = reopen(p).unwrap();
         assert_eq!(p.free_page_count(), free);
@@ -1920,14 +2319,14 @@ mod tests {
         }
         assert_eq!(sizes[49], sizes[10], "page count must reach a steady state");
         assert!(
-            sizes[49] <= 1 + 2 * 10 + 2,
-            "two generations plus free list"
+            sizes[49] <= 1 + 2 * 10 + 2 + 2,
+            "two generations plus free lists and manifests"
         );
     }
 
     #[test]
     fn rejects_damaged_free_lists() {
-        let mut p = Pager::create(MemStorage::new(), MIN_PAGE_SIZE).unwrap();
+        let mut p = create_two_syncs(MIN_PAGE_SIZE);
         let ids: Vec<_> = (0..4).map(|_| p.allocate()).collect();
         for &id in &ids {
             p.write_page(id, b"x").unwrap();

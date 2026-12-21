@@ -111,7 +111,7 @@ use crate::storage::betree::{
     BeTree, Chunk, DEFAULT_CACHE_PAGES, TreeSnapshot, ValueCursor, as_slice,
 };
 use crate::storage::blob::{Data, READ_CHUNK};
-use crate::storage::format::DEFAULT_PAGE_SIZE;
+use crate::storage::format::{CommitSyncs, DEFAULT_PAGE_SIZE};
 use crate::storage::log::{Change, Log};
 use crate::storage::mvcc::{Snapshots, Versions};
 use crate::storage::vfs::{FileStorage, Storage};
@@ -155,6 +155,9 @@ pub struct Options {
     /// Values larger than this are written to the log as soon as they are
     /// put, and held by reference from then on (see "Large values").
     pub blob_threshold: usize,
+    /// How checkpoints make themselves durable: one sync, checked against a
+    /// manifest after a crash (the default), or two.
+    pub commit_syncs: CommitSyncs,
 }
 
 /// Values above this size are written to the log when they are put.
@@ -168,6 +171,7 @@ impl Default for Options {
             page_size: DEFAULT_PAGE_SIZE,
             cache_pages: DEFAULT_CACHE_PAGES,
             blob_threshold: DEFAULT_BLOB_THRESHOLD,
+            commit_syncs: CommitSyncs::default(),
         }
     }
 }
@@ -250,6 +254,7 @@ impl<D: Storage, L: Storage + 'static> Store<D, L> {
             BeTree::open(db)?
         };
         tree.set_cache_capacity(options.cache_pages);
+        tree.set_commit_syncs(options.commit_syncs);
         let header = *tree.pager().header();
 
         let (log, replay) = if new_db {

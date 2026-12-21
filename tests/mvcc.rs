@@ -23,6 +23,7 @@ fn options(durability: Durability, checkpoint_bytes: u64) -> Options {
         // Low, so a third of the values are blobs in the log until a
         // checkpoint moves them to pages.
         blob_threshold: 100,
+        ..Options::default()
     }
 }
 

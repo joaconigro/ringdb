@@ -116,7 +116,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::error::{Error, Result};
 use crate::storage::blob::{Blob, Data};
 use crate::storage::cache::{CacheStats, ClockCache};
-use crate::storage::format::{PageId, PageIo, Pager, UNIT_SIZE, UnitRun};
+use crate::storage::format::{CommitSyncs, PageId, PageIo, Pager, UNIT_SIZE, UnitRun};
 use crate::storage::vfs::Storage;
 
 type Key = Vec<u8>;
@@ -1792,6 +1792,11 @@ impl<S: Storage> BeTree<S> {
         &self.pager
     }
 
+    /// Sets how commits make themselves durable (see [`CommitSyncs`]).
+    pub fn set_commit_syncs(&mut self, syncs: CommitSyncs) {
+        self.pager.set_commit_syncs(syncs);
+    }
+
     fn payload(&self) -> usize {
         self.pager.payload_size()
     }
@@ -3217,6 +3222,9 @@ mod tests {
         let mut t = tree();
         t.put(b"k", &big(1, 10_000)).unwrap();
         t.commit().unwrap();
+        // Opening checks the newest commit's pages and falls back if one
+        // is damaged. Damage an older commit's, as bit rot would.
+        t.commit().unwrap();
         let root = t.root.clone().unwrap();
         let Some(Node::Leaf { entries }) =
             t.shared.load(&root).ok().map(|n| n.decoded().into_owned())
@@ -3244,6 +3252,7 @@ mod tests {
         let mut t = tree();
         t.put(b"k", &big(1, 700)).unwrap(); // under a page: only a tail
         t.commit().unwrap();
+        t.commit().unwrap(); // see `a_damaged_overflow_chain_is_reported`
         let (page, mask) = t.pager().unit_pages().next().unwrap();
         assert_eq!(mask, 0b11);
         let mut image = t.pager().storage().to_vec();

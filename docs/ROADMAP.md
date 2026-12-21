@@ -148,12 +148,18 @@ M2 builds on the read API, then the format changes, then the rest.
       of 10,000 pairs, 51,862 → 854 for 200 puts of 1 MiB. On macOS one
       1 MiB write took 232 µs against 490 µs as 256 page writes; not
       re-measured there yet.
-- [ ] One sync per checkpoint, with a checksum-verified commit (what redb
-      calls 1PC+C): write the pages, a manifest of their ids and 128-bit
-      hashes, and the header, then sync once. After an unclean shutdown,
-      verify the manifest's pages and fall back to the other header slot if
-      any fails. Keep the two-sync commit as an option for untrusted input.
-      Format change.
+- [x] One sync per checkpoint, with a checksum-verified commit (what redb
+      calls 1PC+C): the pager records an XXH3-128 hash of every page and
+      unit run written, and a commit writes a manifest of the ones it keeps,
+      then the header, then syncs once. Opening checks the newest commit
+      against its manifest, falls back to the other header slot if anything
+      is missing, and syncs. `CommitSyncs::Two` keeps the two-sync commit,
+      with no manifest, for untrusted input. Format version 3 (`xxhash-rust`
+      is a new dependency). The crash sweeps run both modes; without the
+      check, or without the fallback, the pager, tree and store sweeps fail.
+      Checkpoints: 2 syncs → 1, at about 0.07 ms more CPU for 10,000 pairs.
+      Opening verifies only the newest commit, so it reads that commit's
+      pages once (usually a small one, as `close` checkpoints last).
 - [ ] Fewer copies on commit. Each key passes through three `BTreeMap`s
       (the write set, the overlay, then collect and drain at the fold) and
       is copied about four times: about 60% of the CPU of inserting 10,000

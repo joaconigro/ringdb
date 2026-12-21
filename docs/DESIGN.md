@@ -250,8 +250,8 @@ own has no snapshot to look its target up in.
     writes them in one copy-on-write commit and records the last included
     transaction in the header. It runs when the log reaches a size threshold,
     on close, and after recovery. The log is then reset. A checkpoint syncs
-    twice, the data pages and then the header, and never the log; M1.5
-    brings that to one (see "Performance plan"). An unsynced reset never
+    the data file once (see "File format") and never the log. An unsynced
+    reset never
     writes the log header slot known to be durable, so a torn header
     leaves the previous one.
   - The log grows in zero-filled chunks, so most appends don't change the
@@ -348,10 +348,26 @@ own has no snapshot to look its target up in.
   versioned header, written in turn by sequence number, so a torn header
   write always leaves the previous commit readable. All other pages are
   fixed-size, with a CRC32 over the page id and the payload. Including the id
-  catches pages written to the wrong place, not just bit rot. A commit syncs
-  the data pages before it writes the header, and pages are copy-on-write, so
-  the old header always points at intact data. M1.5 replaces the two syncs
-  with one and a checksum-verified commit (see "Performance plan").
+  catches pages written to the wrong place, not just bit rot. Pages are
+  copy-on-write, so the old header always points at intact data.
+  - A commit writes its pages, a **manifest** of what it wrote (page ids,
+    offsets, lengths and XXH3-128 hashes), and the header, then syncs once.
+    Opening checks the newest commit against its manifest and, if anything
+    is missing, falls back to the commit before it, which was durable
+    before this one began. The log, reset only after a checkpoint's commit
+    returns, still holds the transactions since. A lost page write leaves
+    older contents with a valid CRC, which is why the manifest hashes the
+    new ones. Opening then syncs, so the next commit never builds on one
+    that is only in the OS cache. This is redb's "1PC+C".
+  - The manifest lists only what the commit keeps: pages or units freed
+    again before it may be reused at once by the next commit, and a crash
+    in that one must not make this one fail its check.
+  - `Options::commit_syncs = CommitSyncs::Two` syncs the pages, then the
+    header, with no manifest: for untrusted input, since a crash shaped by
+    an attacker could in theory forge a non-cryptographic hash.
+  - The file format is version 3 (the manifest). Version 2 files are
+    refused: the format is not stable before the first release, and the
+    other M1.5 format changes will join version 3.
 - **Free pages:** a page freed by a transaction is still referenced by the
   last commit, so it becomes reusable only once the next commit is durable.
   - Snapshots of the tree may still read it, so it first waits in **limbo**,
@@ -458,7 +474,7 @@ one version bump.
   already holds, and records left from before a reset fail the new salt,
   so the first and last syncs protected nothing. Dropping them was the
   first step (done). Then:
-  - **One sync, with a checksum-verified commit.** The pages, a manifest of
+  - **One sync, with a checksum-verified commit (done).** The pages, a manifest of
     their ids and 128-bit hashes, and the header are written and synced
     once. After an unclean shutdown, opening verifies the manifest's pages;
     if any fails, it uses the other header slot instead, whose pages

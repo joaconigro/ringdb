@@ -62,7 +62,7 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
   the checkpoint too, the bulk insert takes 20 ms against SQLite's 9 ms.
   Most of the difference is syncs: a checkpoint synced four times (11.8 of
   its 16.7 ms, below), which SQLite skips under `synchronous=OFF`. It now
-  syncs twice, the database file only (M1.5; not re-measured here yet). Building
+  syncs once, the database file only (M1.5; not re-measured here yet). Building
   the tree takes only about 2.6 ms of CPU.
 - **Point reads are the fastest of the three**, hot or cold. Cached nodes
   are their pages, read in place: a read binary-searches each page on its
@@ -88,7 +88,7 @@ rows, from 2026-12-20 (`cargo bench --bench compare -- scan`):
 - **Large values pay for checkpoints and page-sized I/O.** Every 4 MiB of
   log (`Options::checkpoint_bytes`) triggers a checkpoint, which copies the
   values into pages and syncs. With 1 MiB puts that is a checkpoint every
-  4 puts, at four syncs each (two since M1.5): 70% of the time. Each value is written twice
+  4 puts, at four syncs each (one since M1.5): 70% of the time. Each value is written twice
   (to the log, then to pages, one write call per page; per MiB since
   M1.5), and overwriting a
   value first reads its old chain of pages to find which ones to free. A

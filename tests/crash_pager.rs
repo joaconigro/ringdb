@@ -1,13 +1,19 @@
 //! Crash and fault tests for the pager (`src/storage/format.rs`).
 //!
-//! The workload makes a series of commits. Commit `n` writes page `n`, filled
-//! with the byte `n`, and makes it the root. After any crash, recovery must
-//! land on a commit that is complete and no older than the last one that was
-//! acknowledged.
+//! The workload makes a series of commits. Commit `n` writes a new page,
+//! filled with the byte `n`, and makes it the root. After any crash, recovery
+//! must land on a commit that is complete and no older than the last one that
+//! was acknowledged.
+//!
+//! Every sweep runs with both commit modes: one sync, where opening checks
+//! the newest commit against its manifest and may fall back to the one
+//! before, and two syncs.
 
 use ringdb::Error;
 use ringdb::storage::faulty::{CrashMode, FaultyStorage};
-use ringdb::storage::format::{MIN_PAGE_SIZE, Pager};
+use ringdb::storage::format::{CommitSyncs, MIN_PAGE_SIZE, PageId, Pager};
+
+const MODES: [CommitSyncs; 2] = [CommitSyncs::One, CommitSyncs::Two];
 
 const COMMITS: u64 = 5;
 const SEEDS: u64 = 24;
@@ -16,27 +22,32 @@ fn payload(p: &Pager<FaultyStorage>, n: u64) -> Vec<u8> {
     vec![n as u8; p.payload_size()]
 }
 
-fn fresh(sector: usize) -> Pager<FaultyStorage> {
-    Pager::create(FaultyStorage::new().with_sector_size(sector), MIN_PAGE_SIZE).unwrap()
+fn fresh(sector: usize, syncs: CommitSyncs) -> Pager<FaultyStorage> {
+    let mut p =
+        Pager::create(FaultyStorage::new().with_sector_size(sector), MIN_PAGE_SIZE).unwrap();
+    p.set_commit_syncs(syncs);
+    p
 }
 
-/// Runs the workload until it finishes or fails. Returns the number of the
-/// last commit that returned `Ok`.
-fn workload(p: &mut Pager<FaultyStorage>) -> u64 {
+/// Runs the workload until it finishes or fails. Returns the page each
+/// commit wrote (index `n` for commit `n`; index 0 is unused) and the number
+/// of the last commit that returned `Ok`.
+fn workload(p: &mut Pager<FaultyStorage>) -> (Vec<PageId>, u64) {
+    let mut ids = vec![0];
     let mut acked = 0;
     for n in 1..=COMMITS {
         let id = p.allocate();
-        assert_eq!(id, n, "the workload relies on sequential page ids");
+        ids.push(id);
         if p.write_page(id, &payload(p, n)).is_err() || p.commit(id).is_err() {
             break;
         }
         acked = n;
     }
-    acked
+    (ids, acked)
 }
 
 /// Checks that `image` recovers to a complete commit in `acked..=acked + 1`.
-fn check_recovery(image: Vec<u8>, acked: u64, what: &str) {
+fn check_recovery(image: Vec<u8>, ids: &[PageId], acked: u64, what: &str) {
     let p = Pager::open(FaultyStorage::from_vec(image))
         .unwrap_or_else(|e| panic!("{what}: recovery failed: {e}"));
     let seq = p.header().sequence;
@@ -44,11 +55,11 @@ fn check_recovery(image: Vec<u8>, acked: u64, what: &str) {
         seq == acked || (seq == acked + 1 && acked < COMMITS),
         "{what}: recovered commit {seq}, but commit {acked} was acknowledged"
     );
-    assert_eq!(p.header().root, seq, "{what}: wrong root");
+    assert_eq!(p.header().root, ids[seq as usize], "{what}: wrong root");
     for n in 1..=seq {
         let page = p
-            .read_page(n)
-            .unwrap_or_else(|e| panic!("{what}: page {n} of commit {seq} is unreadable: {e}"));
+            .read_page(ids[n as usize])
+            .unwrap_or_else(|e| panic!("{what}: page of commit {n} is unreadable: {e}"));
         assert_eq!(
             page,
             payload(&p, n),
@@ -59,31 +70,33 @@ fn check_recovery(image: Vec<u8>, acked: u64, what: &str) {
 
 #[test]
 fn recovers_from_a_crash_at_every_point() {
-    let total_ops = {
-        let mut p = fresh(512);
-        let before = p.storage().ops();
-        assert_eq!(workload(&mut p), COMMITS);
-        p.storage().ops() - before
-    };
-    assert!(total_ops > 0);
+    for syncs in MODES {
+        let total_ops = {
+            let mut p = fresh(512, syncs);
+            let before = p.storage().ops();
+            assert_eq!(workload(&mut p).1, COMMITS);
+            p.storage().ops() - before
+        };
+        assert!(total_ops > 0);
 
-    let mut images_checked = 0;
-    for sector in [512, 64, 1] {
-        for k in 0..=total_ops {
-            let mut p = fresh(sector);
-            p.storage().crash_after(k);
-            let acked = workload(&mut p);
-            let modes = [CrashMode::LoseUnsynced, CrashMode::KeepUnsynced]
-                .into_iter()
-                .chain((0..SEEDS).map(CrashMode::Random));
-            for mode in modes {
-                let what = format!("sector {sector}, crash after op {k}, {mode:?}");
-                check_recovery(p.storage().crash_image(mode), acked, &what);
-                images_checked += 1;
+        let mut images_checked = 0;
+        for sector in [512, 64, 1] {
+            for k in 0..=total_ops {
+                let mut p = fresh(sector, syncs);
+                p.storage().crash_after(k);
+                let (ids, acked) = workload(&mut p);
+                let modes = [CrashMode::LoseUnsynced, CrashMode::KeepUnsynced]
+                    .into_iter()
+                    .chain((0..SEEDS).map(CrashMode::Random));
+                for mode in modes {
+                    let what = format!("{syncs:?}, sector {sector}, crash after op {k}, {mode:?}");
+                    check_recovery(p.storage().crash_image(mode), &ids, acked, &what);
+                    images_checked += 1;
+                }
             }
         }
+        assert!(images_checked > 500);
     }
-    assert!(images_checked > 500);
 }
 
 /// After a failed sync, the kernel may already have dropped the dirty pages
@@ -92,25 +105,29 @@ fn recovers_from_a_crash_at_every_point() {
 /// refuse to go on instead.
 #[test]
 fn a_failed_sync_poisons_the_pager() {
-    let mut p = fresh(512);
-    assert_eq!(workload(&mut p), COMMITS);
+    for syncs in MODES {
+        let mut p = fresh(512, syncs);
+        let (ids, acked) = workload(&mut p);
+        assert_eq!(acked, COMMITS);
 
-    let id = p.allocate();
-    p.write_page(id, &payload(&p, 9)).unwrap();
-    p.storage().fail_syncs(1);
-    assert!(p.commit(id).is_err());
+        let id = p.allocate();
+        p.write_page(id, &payload(&p, 9)).unwrap();
+        p.storage().fail_syncs(1);
+        assert!(p.commit(id).is_err());
 
-    // Retrying must not succeed, and neither may anything else.
-    assert!(matches!(p.commit(id), Err(Error::Poisoned)));
-    assert!(matches!(p.write_page(id, b"x"), Err(Error::Poisoned)));
-    assert!(matches!(p.read_page(1), Err(Error::Poisoned)));
+        // Retrying must not succeed, and neither may anything else.
+        assert!(matches!(p.commit(id), Err(Error::Poisoned)));
+        assert!(matches!(p.write_page(id, b"x"), Err(Error::Poisoned)));
+        assert!(matches!(p.read_page(ids[1]), Err(Error::Poisoned)));
 
-    // Reopening recovers the last good commit.
-    check_recovery(
-        p.storage().crash_image(CrashMode::KeepUnsynced),
-        COMMITS,
-        "after failed sync",
-    );
+        // Reopening recovers the last good commit.
+        check_recovery(
+            p.storage().crash_image(CrashMode::KeepUnsynced),
+            &ids,
+            COMMITS,
+            &format!("{syncs:?}, after failed sync"),
+        );
+    }
 }
 
 /// A crash during `Pager::create` leaves no database. Opening such a file must
@@ -197,8 +214,8 @@ fn check_churn_recovery(image: Vec<u8>, gens: &[Vec<u64>], acked: u64, what: &st
             "{what}: live page {id} has the wrong contents"
         );
     }
-    // Every page is live, free, or holds the free list: nothing leaked.
-    let accounted = 1 + live.len() + p.free_page_count() + p.freelist_page_count();
+    // Every page is live, free, or holds metadata: nothing leaked.
+    let accounted = 1 + live.len() + p.free_page_count() + p.meta_page_count();
     assert_eq!(p.page_count() as usize, accounted, "{what}: pages leaked");
 
     // The recovered database keeps working: replace the live generation.
@@ -215,26 +232,28 @@ fn check_churn_recovery(image: Vec<u8>, gens: &[Vec<u64>], acked: u64, what: &st
 
 #[test]
 fn recovers_with_page_reuse_at_every_point() {
-    let total_ops = {
-        let mut p = fresh(512);
-        let before = p.storage().ops();
-        assert_eq!(churn(&mut p).1, CHURN_COMMITS);
-        p.storage().ops() - before
-    };
+    for syncs in MODES {
+        let total_ops = {
+            let mut p = fresh(512, syncs);
+            let before = p.storage().ops();
+            assert_eq!(churn(&mut p).1, CHURN_COMMITS);
+            p.storage().ops() - before
+        };
 
-    // Byte-level tearing is covered by the narrow sweep above; at this size
-    // it would cost a coin flip per byte of every image.
-    for sector in [512, 64] {
-        for k in 0..=total_ops {
-            let mut p = fresh(sector);
-            p.storage().crash_after(k);
-            let (gens, acked) = churn(&mut p);
-            let modes = [CrashMode::LoseUnsynced, CrashMode::KeepUnsynced]
-                .into_iter()
-                .chain((0..4).map(CrashMode::Random));
-            for mode in modes {
-                let what = format!("sector {sector}, crash after op {k}, {mode:?}");
-                check_churn_recovery(p.storage().crash_image(mode), &gens, acked, &what);
+        // Byte-level tearing is covered by the narrow sweep above; at this
+        // size it would cost a coin flip per byte of every image.
+        for sector in [512, 64] {
+            for k in 0..=total_ops {
+                let mut p = fresh(sector, syncs);
+                p.storage().crash_after(k);
+                let (gens, acked) = churn(&mut p);
+                let modes = [CrashMode::LoseUnsynced, CrashMode::KeepUnsynced]
+                    .into_iter()
+                    .chain((0..4).map(CrashMode::Random));
+                for mode in modes {
+                    let what = format!("{syncs:?}, sector {sector}, crash after op {k}, {mode:?}");
+                    check_churn_recovery(p.storage().crash_image(mode), &gens, acked, &what);
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ rust-version = "1.89"  # File::try_lock
 
 [dependencies]
 crc32fast = "1"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [dev-dependencies]
 criterion = "0.8"
